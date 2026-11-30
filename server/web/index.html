@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="See RepMind community rankings and timed workout competitions.">
+  <title>RepMind Community</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/site.js" defer></script>
+</head>
+<body>
+  <header class="site-header"><a class="brand" href="/">RepMind <span>Community</span></a><nav aria-label="Page sections"><a href="#competitions">Competitions</a><a href="#leaderboard">Leaderboard</a></nav></header>
+  <main id="community">
+    <section class="intro">
+      <h1>Train together.<br>See where you stand.</h1>
+      <p>Join a timed challenge in RepMind or compare the workout totals participants chose to share.</p>
+    </section>
+    <section id="public-profile" class="panel" hidden aria-labelledby="profile-title">
+      <h2 id="profile-title">Public profile</h2>
+      <div id="profile-metrics"></div>
+    </section>
+    <div class="layout">
+      <section id="competitions" class="panel" aria-labelledby="competitions-title">
+        <h2 id="competitions-title">Competitions</h2>
+        <div id="competition-list" aria-live="polite"><p>Loading competitions…</p></div>
+        <div id="competition-detail" hidden></div>
+      </section>
+      <section id="leaderboard" class="panel" aria-labelledby="leaderboard-title">
+        <div class="panel-heading">
+          <h2 id="leaderboard-title">Leaderboard</h2>
+          <label>Metric <select id="leaderboard-metric"></select></label>
+        </div>
+        <div id="leaderboard-results" aria-live="polite"><p>Loading rankings…</p></div>
+      </section>
+    </div>
+  </main>
+  <footer><p>Rankings use totals submitted by participants.</p><a href="/admin">Competition administration</a></footer>
+</body>
+</html>

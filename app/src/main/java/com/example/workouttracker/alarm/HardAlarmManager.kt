@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.Instant
-import java.time.OffsetDateTime
+import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Calendar
 
@@ -246,7 +246,13 @@ class HardAlarmManager(private val context: Context) {
 
     suspend fun verifyWorkouts(repo: SessionRepository): VerificationResult = withContext(Dispatchers.IO) {
         val currentCfg = loadConfig()
-        val triggerTs = currentCfg.triggeredTimestamp
+        val now = Instant.now()
+        val zone = ZoneId.systemDefault()
+        val triggerTime = if (currentCfg.isRinging && currentCfg.triggeredTimestamp > 0L) {
+            Instant.ofEpochMilli(currentCfg.triggeredTimestamp)
+        } else {
+            LocalDate.now(zone).atStartOfDay(zone).toInstant()
+        }
         val required = currentCfg.requiredWorkouts
 
         if (required.isEmpty()) {
@@ -255,19 +261,10 @@ class HardAlarmManager(private val context: Context) {
 
         val allSessions = repo.getAllSessions()
         
-        // Filter sessions done AFTER alarm started ringing (if ringing) AND auto-tracked (isManual == false)
         val validSessions = allSessions.filter { session ->
             if (session.isManual) return@filter false
-            if (triggerTs <= 0L) return@filter true // When testing manually in Settings, check all today's sessions
-            val sessionTs = try {
-                val instant = try {
-                    OffsetDateTime.parse(session.timestampIso).toInstant()
-                } catch (_: Exception) {
-                    Instant.parse(session.timestampIso)
-                }
-                instant.toEpochMilli()
-            } catch (_: Exception) { 0L }
-            sessionTs >= triggerTs
+            val timestamp = com.example.workouttracker.Utils.parseTimestamp(session.timestampIso) ?: return@filter false
+            timestamp >= triggerTime && timestamp <= now
         }
 
         val completedCounts = mutableMapOf<String, Int>()

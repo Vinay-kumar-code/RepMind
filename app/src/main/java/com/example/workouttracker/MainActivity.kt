@@ -1,6 +1,7 @@
 package com.example.workouttracker
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -13,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -22,6 +24,13 @@ import com.example.workouttracker.ui.WorkoutApp
 import com.example.workouttracker.ui.theme.WorkoutTrackerTheme
 
 class MainActivity : ComponentActivity() {
+    private val openCardioRequest = mutableIntStateOf(0)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == CardioService.OPEN_CARDIO) openCardioRequest.intValue++
+    }
+
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
@@ -47,6 +56,7 @@ class MainActivity : ComponentActivity() {
             t.printStackTrace()
         }
         super.onCreate(savedInstanceState)
+        if (intent.action == CardioService.OPEN_CARDIO) openCardioRequest.intValue++
 
         try {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) 
@@ -81,8 +91,8 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     if (db != null) {
-                        val repo = remember { SessionRepository(db.sessionDao()) }
-                        WorkoutApp(repo = repo, themePrefs = themePrefs)
+                        val repo = remember { SessionRepository(db) }
+                        WorkoutApp(repo = repo, themePrefs = themePrefs, openCardioRequest = openCardioRequest.intValue)
                     }
                 }
             }

@@ -3,30 +3,36 @@ package com.example.workouttracker.ui
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import com.example.workouttracker.PoseClassifier
 import com.example.workouttracker.WorkoutEngine
-import com.example.workouttracker.WorkoutEngine.Feedback
 import java.util.concurrent.Executors
 
 @SuppressLint("UnsafeOptInUsageError")
 @Composable
 fun PreviewCameraView(
     engine: WorkoutEngine,
+    trackingEnabled: Boolean,
     modifier: Modifier = Modifier,
     performanceSettings: PerformanceSettings = PerformanceSettings(),
     showLandmarks: Boolean = false,
@@ -34,109 +40,111 @@ fun PreviewCameraView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
-    val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-    val poseClassifier = remember { PoseClassifier(context) }
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-
+    val previewView = remember(context) { PreviewView(context) }
+    val tracking by rememberUpdatedState(trackingEnabled)
     var landmarksState by remember { mutableStateOf<List<FloatArray>?>(null) }
-    var feedbackState by remember { mutableStateOf<Feedback?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(performanceSettings) {
-        // If model size toggle were implemented we'd recreate classifier here.
-        onDispose { }
+    LaunchedEffect(engine, trackingEnabled) {
+        if (!trackingEnabled) engine.interruptAdditionalTracking()
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(previewView, lifecycleOwner, engine, cameraSelector, performanceSettings) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        val cameraExecutor = Executors.newSingleThreadExecutor()
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+        val analysis = ImageAnalysis.Builder()
+            .setTargetResolution(Size(performanceSettings.targetWidth, performanceSettings.targetHeight))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+        var provider: ProcessCameraProvider? = null
+        var classifier: PoseClassifier? = null
+        var disposed = false
+        cameraError = null
+        landmarksState = null
+
+        cameraExecutor.execute {
+            try {
+                val poseClassifier = PoseClassifier(context.applicationContext)
+                classifier = poseClassifier
+                providerFuture.addListener({
+                    if (!disposed) {
+                        try {
+                            val cameraProvider = providerFuture.get()
+                            provider = cameraProvider
+                            var frames = 0
+                            var lastFrameAt = 0L
+                            val minInterval = 1000L / performanceSettings.maxFps.coerceAtLeast(1)
+                            val frameSkip = performanceSettings.frameSkipModulo.coerceAtLeast(1)
+                            analysis.setAnalyzer(cameraExecutor) { image ->
+                                try {
+                                    frames++
+                                    val timestamp = SystemClock.elapsedRealtime()
+                                    if (frames % frameSkip == 0 && timestamp - lastFrameAt >= minInterval) {
+                                        lastFrameAt = timestamp
+                                        val rotation = image.imageInfo.rotationDegrees
+                                        val aspectRatio = if (rotation % 180 == 0) image.width.toFloat() / image.height
+                                            else image.height.toFloat() / image.width
+                                        val landmarks = poseClassifier.detectForVideo(
+                                            image,
+                                            timestamp,
+                                            mirror = cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA
+                                        )
+                                        mainHandler.post {
+                                            if (!disposed) {
+                                                landmarksState = landmarks
+                                                if (tracking) engine.updateFromLandmarks(landmarks, timestamp, aspectRatio)
+                                            }
+                                        }
+                                    }
+                                } catch (oom: OutOfMemoryError) {
+                                    Log.e("PreviewCameraView", "Out of memory analyzing camera frame", oom)
+                                } finally {
+                                    image.close()
+                                }
+                            }
+                            cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, analysis)
+                        } catch (error: Exception) {
+                            Log.e("PreviewCameraView", "Camera binding failed", error)
+                            cameraError = "Camera unavailable. Try switching cameras."
+                        }
+                    }
+                }, ContextCompat.getMainExecutor(context))
+            } catch (error: Exception) {
+                Log.e("PreviewCameraView", "Pose model setup failed", error)
+                mainHandler.post {
+                    if (!disposed) cameraError = "Pose tracking couldn’t start."
+                }
+            }
+        }
+
         onDispose {
+            disposed = true
+            engine.interruptAdditionalTracking()
+            analysis.clearAnalyzer()
+            provider?.unbind(preview, analysis)
+            cameraExecutor.execute { classifier?.close() }
             cameraExecutor.shutdown()
-            poseClassifier.close()
         }
     }
 
     Box(modifier = modifier) {
-        AndroidView(
-            factory = { ctx ->
-                val previewView = PreviewView(ctx)
-                val cameraProvider = cameraProviderFuture.get()
-                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                val imageAnalysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(performanceSettings.targetWidth, performanceSettings.targetHeight))
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                var frameCounter = 0
-                var lastProcessTime = 0L
-                imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                    try {
-                        frameCounter++
-                        // Frame skip
-                        if (performanceSettings.frameSkipModulo > 1 && frameCounter % performanceSettings.frameSkipModulo != 0) {
-                            imageProxy.close(); return@setAnalyzer
-                        }
-                        val now = System.currentTimeMillis()
-                        val minInterval = 1000L / performanceSettings.maxFps.coerceAtLeast(1)
-                        if (now - lastProcessTime < minInterval) {
-                            imageProxy.close(); return@setAnalyzer
-                        }
-                        lastProcessTime = now
-                        analyzeImage(imageProxy, poseClassifier, engine) { lm ->
-                            val fb = engine.getLastFeedback()
-                            mainHandler.post {
-                                landmarksState = lm
-                                feedbackState = fb
-                            }
-                        }
-                        if (frameCounter % 180 == 0) {
-                            val rt = Runtime.getRuntime()
-                            val used = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
-                            Log.d("PreviewCameraView", "MemUsedMB=$used fpsSetting=${performanceSettings.maxFps}")
-                        }
-                    } catch (oom: OutOfMemoryError) {
-                        Log.e("PreviewCameraView", "OOM in analyzer, skipping frame", oom)
-                        imageProxy.close()
-                    }
-                }
-                try {
-                    cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        cameraSelector,
-                        preview,
-                        imageAnalysis
-                    )
-                } catch (e: Exception) {
-                    Log.e("PreviewCameraView", "Camera binding failed", e)
-                }
-                previewView
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
         if (showLandmarks) {
             PoseOverlay(
                 landmarks = landmarksState,
-                feedback = feedbackState,
+                feedback = engine.getLastFeedback(),
                 modifier = Modifier.fillMaxSize()
             )
         }
-    }
-}
-
-@SuppressLint("UnsafeOptInUsageError")
-private fun analyzeImage(
-    imageProxy: ImageProxy,
-    poseClassifier: PoseClassifier,
-    engine: WorkoutEngine,
-    onResult: (List<FloatArray>?) -> Unit
-) {
-    try {
-        val ts = System.currentTimeMillis()
-        val landmarks = poseClassifier.detectForVideo(imageProxy, ts)
-        engine.updateFromLandmarks(landmarks, ts)
-        onResult(landmarks)
-    } catch (e: Exception) {
-        Log.e("PreviewCameraView", "Image analysis failed", e)
-    } finally {
-        imageProxy.close()
+        cameraError?.let {
+            Text(
+                text = it,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+            )
+        }
     }
 }
 

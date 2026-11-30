@@ -35,32 +35,45 @@ class PoseClassifier(context: Context) {
     /**
      * Returns first detected pose landmarks as float[ x, y, visibility ].
      */
-    fun detectForVideo(imageProxy: ImageProxy, timestampMs: Long): List<FloatArray>? {
+    fun detectForVideo(imageProxy: ImageProxy, timestampMs: Long, mirror: Boolean): List<FloatArray>? {
         return try {
-            val bitmap = imageProxyToBitmapCorrected(imageProxy)
-            val mpImage = BitmapImageBuilder(bitmap).build()
-            val result: PoseLandmarkerResult = landmarker.detectForVideo(mpImage, timestampMs)
-            if (result.landmarks().isEmpty()) return null
-            result.landmarks()[0].map { lm -> floatArrayOf(lm.x(), lm.y(), lm.visibility().orElse(0f)) }
+            val bitmap = imageProxyToBitmapCorrected(imageProxy, mirror)
+            try {
+                val mpImage = BitmapImageBuilder(bitmap).build()
+                try {
+                    val result: PoseLandmarkerResult = landmarker.detectForVideo(mpImage, timestampMs)
+                    result.landmarks().firstOrNull()?.map { lm ->
+                        floatArrayOf(lm.x(), lm.y(), lm.visibility().orElse(0f))
+                    }
+                } finally {
+                    mpImage.close()
+                }
+            } finally {
+                bitmap.recycle()
+            }
         } catch (e: Exception) {
             Log.e("PoseClassifier", "Detection failed", e)
             null
         }
     }
 
-    private fun imageProxyToBitmapCorrected(imageProxy: ImageProxy): Bitmap {
+    private fun imageProxyToBitmapCorrected(imageProxy: ImageProxy, mirror: Boolean): Bitmap {
         val width = imageProxy.width
         val height = imageProxy.height
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        yuvConverter.yuvToRgb(imageProxy, bitmap)
-
-        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val matrix = Matrix().apply {
-            postRotate(rotationDegrees.toFloat())
-            // Mirror horizontally for front camera (we use DEFAULT_FRONT_CAMERA)
-            postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
+        var corrected: Bitmap? = null
+        try {
+            yuvConverter.yuvToRgb(imageProxy, bitmap)
+            val matrix = Matrix().apply {
+                postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+                if (mirror) postScale(-1f, 1f)
+            }
+            return Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true).also {
+                corrected = it
+            }
+        } finally {
+            if (corrected !== bitmap) bitmap.recycle()
         }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     fun close() { landmarker.close() }

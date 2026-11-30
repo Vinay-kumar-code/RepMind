@@ -14,6 +14,14 @@ class ThemePreferences(context: Context) {
     private val _useMaterialYou = MutableStateFlow(prefs.getBoolean("use_material_you", true))
     val useMaterialYou: StateFlow<Boolean> = _useMaterialYou
 
+    private val _showLandmarks = MutableStateFlow(prefs.getBoolean("show_landmarks", false))
+    val showLandmarks: StateFlow<Boolean> = _showLandmarks
+
+    fun setShowLandmarks(show: Boolean) {
+        prefs.edit().putBoolean("show_landmarks", show).apply()
+        _showLandmarks.value = show
+    }
+
     fun setThemeMode(mode: Int) {
         prefs.edit().putInt("theme_mode", mode).apply()
         _themeMode.value = mode

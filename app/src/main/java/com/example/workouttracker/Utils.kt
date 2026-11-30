@@ -1,8 +1,10 @@
 package com.example.workouttracker
 
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import kotlin.math.*
 
 /**
@@ -10,12 +12,18 @@ import kotlin.math.*
  */
 object Utils {
     
+    fun parseTimestamp(value: String): Instant? = try {
+        OffsetDateTime.parse(value).toInstant()
+    } catch (_: DateTimeParseException) {
+        null
+    }
+
     /**
      * Format a timestamp ISO string to a human-readable format
      */
     fun formatTimestamp(timestampIso: String, pattern: String = "MMM dd, yyyy HH:mm"): String {
         return try {
-            val instant = Instant.parse(timestampIso)
+            val instant = parseTimestamp(timestampIso) ?: return timestampIso.take(10)
             val localDateTime = instant.atZone(ZoneId.systemDefault()).toLocalDateTime()
             val formatter = DateTimeFormatter.ofPattern(pattern)
             localDateTime.format(formatter)

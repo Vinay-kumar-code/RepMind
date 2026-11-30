@@ -2,6 +2,4 @@
 <full-backup-content>
     <!-- Include the database in backups -->
     <include domain="database" path="."/>
-    <!-- Exclude temporary files -->
-    <exclude domain="cache" path="."/>
 </full-backup-content>

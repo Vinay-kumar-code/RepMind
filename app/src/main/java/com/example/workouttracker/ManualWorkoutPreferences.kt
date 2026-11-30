@@ -36,11 +36,20 @@ class ManualWorkoutPreferences(context: Context) {
             ManualWorkoutType("default_mountain_climbers", "Mountain Climbers", isDurationBased = false, isCustom = false),
             ManualWorkoutType("default_russian_twists", "Russian Twists", isDurationBased = false, isCustom = false),
             ManualWorkoutType("default_calf_raises", "Calf Raises", isDurationBased = false, isCustom = false),
+            ManualWorkoutType("default_lateral_raises", "Lateral Raises", isDurationBased = false),
+            ManualWorkoutType("default_glute_bridges", "Glute Bridges", isDurationBased = false),
+            ManualWorkoutType("default_crunches", "Crunches", isDurationBased = false),
+            ManualWorkoutType("default_tricep_dips", "Tricep Dips", isDurationBased = false),
+            ManualWorkoutType("default_leg_raises", "Leg Raises", isDurationBased = false),
+            ManualWorkoutType("default_high_knees", "High Knees", isDurationBased = false),
+            ManualWorkoutType("default_walking", "Walking", isDurationBased = true),
             ManualWorkoutType("default_running", "Running", isDurationBased = true, isCustom = false),
             ManualWorkoutType("default_cycling", "Cycling", isDurationBased = true, isCustom = false),
             ManualWorkoutType("default_swimming", "Swimming", isDurationBased = true, isCustom = false),
             ManualWorkoutType("default_plank", "Plank", isDurationBased = true, isCustom = false)
-        )
+        ) + AdditionalExercise.entries.map { exercise ->
+            ManualWorkoutType("default_" + exercise.type.name.lowercase(), exercise.label, exercise.timed)
+        }
         private const val KEY_CUSTOM_TYPES = "custom_workout_types_json"
     }
 

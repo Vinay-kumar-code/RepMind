@@ -2,11 +2,15 @@ package com.example.workouttracker
 
 import com.example.workouttracker.db.DailyProgressEntity
 import com.example.workouttracker.db.SessionRepository
+import com.example.workouttracker.db.UserProfileEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -36,6 +40,9 @@ class ProgressManager(
     private val _dailyState = MutableStateFlow<DailyState?>(null)
     val dailyState: StateFlow<DailyState?> = _dailyState
 
+    private val progressMutex = Mutex()
+
+    @Volatile
     private var cachedGoals: DailyGoals = DailyGoals(10,10,60)
 
     companion object {
@@ -44,12 +51,13 @@ class ProgressManager(
 
     private fun today(): String = LocalDate.now(IST_ZONE).toString()
 
-    fun load(initialLevelInfo: LevelSystem.LevelInfo, totalXp: Float, profile: com.example.workouttracker.db.UserProfileEntity?) {
-        updateCachedGoals(initialLevelInfo, profile)
-        scope.launch(Dispatchers.IO) { loadOrCreate(initialLevelInfo.level, totalXp) }
+    fun load() {
+        scope.launch(Dispatchers.IO) {
+            progressMutex.withLock { publishCurrentProgress() }
+        }
     }
 
-    private fun updateCachedGoals(levelInfo: LevelSystem.LevelInfo, profile: com.example.workouttracker.db.UserProfileEntity?) {
+    private fun updateCachedGoals(levelInfo: LevelSystem.LevelInfo, profile: UserProfileEntity?) {
         if (profile?.useCustomGoals == true) {
             cachedGoals = DailyGoals(profile.customPushGoal, profile.customSquatGoal, profile.customBicepGoal)
         } else {
@@ -57,21 +65,17 @@ class ProgressManager(
         }
     }
 
-    private suspend fun loadOrCreate(level: Int, totalXp: Float) {
+    private suspend fun publishCurrentProgress() {
+        val profile = repo.getProfile()
+        val totalXp = profile?.totalXp ?: 0f
+        val levelInfo = LevelSystem.levelFromXp(totalXp)
+        updateCachedGoals(levelInfo, profile)
         val date = today()
-        val existing = repo.getDaily(date)
-        val entity = existing ?: DailyProgressEntity(
+        val entity = repo.getDaily(date) ?: DailyProgressEntity(
             date = date,
-            pushups = 0,
-            squats = 0,
-            plankSeconds = 0,
-            bicepLeft = 0,
-            bicepRight = 0,
-            goalsMet = false,
-            lastUpdatedIso = java.time.Instant.now().toString()
-        ).also { repo.upsertDaily(it) }
-        val streak = computeStreak()
-        publish(entity, level, totalXp, streak)
+            lastUpdatedIso = Instant.now().toString()
+        )
+        publish(entity, levelInfo.level, totalXp, computeStreak())
     }
 
     suspend fun computeStreak(): Int {
@@ -86,8 +90,7 @@ class ProgressManager(
             val isAchievement = session.exercise.startsWith("Achievement", ignoreCase = true)
             val isStepSync = session.exercise.equals("steps", ignoreCase = true)
             if (!isAchievement && !isStepSync && (session.reps > 0 || session.durationSeconds > 0 || session.totalXp > 0f)) {
-                val date = sessionDate(session.timestampIso)
-                activeDates.add(date)
+                sessionDate(session.timestampIso)?.let(activeDates::add)
             }
         }
 
@@ -135,77 +138,6 @@ class ProgressManager(
         )
     }
 
-    fun updateGoals(levelInfo: LevelSystem.LevelInfo, totalXp: Float, profile: com.example.workouttracker.db.UserProfileEntity?) {
-        updateCachedGoals(levelInfo, profile)
-        scope.launch(Dispatchers.IO) {
-            val date = today()
-            val entity = repo.getDaily(date) ?: return@launch
-            val updated = entity.copy(goalsMet = goalsMet(entity))
-            repo.upsertDaily(updated)
-            val streak = computeStreak()
-            publish(updated, levelInfo.level, totalXp, streak)
-        }
-    }
-
-    fun recordPushups(count: Int, levelInfo: LevelSystem.LevelInfo, totalXp: Float) {
-        scope.launch(Dispatchers.IO) { mutateDay(pushupsDelta = count, levelInfo = levelInfo, totalXp = totalXp) }
-    }
-    fun recordSquats(count: Int, levelInfo: LevelSystem.LevelInfo, totalXp: Float) {
-        scope.launch(Dispatchers.IO) { mutateDay(squatsDelta = count, levelInfo = levelInfo, totalXp = totalXp) }
-    }
-    fun recordBicepLeft(count: Int, levelInfo: LevelSystem.LevelInfo, totalXp: Float) {
-        scope.launch(Dispatchers.IO) { mutateDay(bicepLeftDelta = count, levelInfo = levelInfo, totalXp = totalXp) }
-    }
-    fun recordBicepRight(count: Int, levelInfo: LevelSystem.LevelInfo, totalXp: Float) {
-        scope.launch(Dispatchers.IO) { mutateDay(bicepRightDelta = count, levelInfo = levelInfo, totalXp = totalXp) }
-    }
-
-    private suspend fun mutateDay(
-        pushupsDelta: Int = 0,
-        squatsDelta: Int = 0,
-        bicepLeftDelta: Int = 0,
-        bicepRightDelta: Int = 0,
-        levelInfo: LevelSystem.LevelInfo,
-        totalXp: Float
-    ) {
-        val date = today()
-        val existing = repo.getDaily(date) ?: DailyProgressEntity(
-            date = date,
-            pushups = 0,
-            squats = 0,
-            plankSeconds = 0,
-            bicepLeft = 0,
-            bicepRight = 0,
-            goalsMet = false,
-            lastUpdatedIso = java.time.Instant.now().toString()
-        )
-        val newPush = (existing.pushups + pushupsDelta).coerceAtLeast(0)
-        val newSquat = (existing.squats + squatsDelta).coerceAtLeast(0)
-        val newLeft = (existing.bicepLeft + bicepLeftDelta).coerceAtLeast(0)
-        val newRight = (existing.bicepRight + bicepRightDelta).coerceAtLeast(0)
-        val updatedEntity = existing.copy(
-            pushups = newPush,
-            squats = newSquat,
-            bicepLeft = newLeft,
-            bicepRight = newRight,
-            goalsMet = goalsMet(existing.copy(
-                pushups = newPush,
-                squats = newSquat,
-                bicepLeft = newLeft,
-                bicepRight = newRight
-            )),
-            lastUpdatedIso = java.time.Instant.now().toString()
-        )
-        repo.upsertDaily(updatedEntity)
-        val streak = computeStreak()
-        publish(updatedEntity, levelInfo.level, totalXp, streak)
-    }
-
-    private fun goalsMet(dp: DailyProgressEntity): Boolean =
-        dp.pushups >= cachedGoals.push &&
-        dp.squats >= cachedGoals.squat &&
-        (dp.bicepLeft + dp.bicepRight) >= cachedGoals.bicep
-
     suspend fun getWeeklyProgress(): List<Float> {
         val weekly = MutableList(7) { 0f }
         val recents = repo.getRecentDaily(7)
@@ -226,95 +158,59 @@ class ProgressManager(
         return weekly
     }
 
-    suspend fun recalculateDailyProgress() {
-        val allSessions = repo.getAllSessions()
-        val dailyMap = mutableMapOf<String, DailyProgressEntity>()
-        
-        for (session in allSessions) {
-            val date = sessionDate(session.timestampIso)
-            
-            val dp = dailyMap[date] ?: DailyProgressEntity(
-                date = date,
-                pushups = 0,
-                squats = 0,
-                plankSeconds = 0,
-                bicepLeft = 0,
-                bicepRight = 0,
-                goalsMet = false,
-                lastUpdatedIso = java.time.Instant.now().toString()
-            )
-            
-            val ex = session.exercise.lowercase().trim().replace("-", "_").replace(" ", "_")
-            var push = dp.pushups
-            var squat = dp.squats
-            var bLeft = dp.bicepLeft
-            var bRight = dp.bicepRight
-            
-            when {
-                ex.startsWith("pushup") -> push += session.reps
-                ex.startsWith("squat") -> squat += session.reps
-                ex.contains("left") && ex.contains("bicep") -> bLeft += session.reps
-                ex.contains("right") && ex.contains("bicep") -> bRight += session.reps
-                ex.contains("bicep") -> {
-                    bLeft += session.reps / 2
-                    bRight += (session.reps + 1) / 2
+    suspend fun recalculateDailyProgress() = progressMutex.withLock {
+        repo.rebuildDailyProgress { sessions, profile ->
+            val sessionsByDate = sessions
+                .mapNotNull { session -> sessionDate(session.timestampIso)?.let { it to session } }
+                .groupBy({ it.first }, { it.second })
+                .toSortedMap()
+            val updatedAt = Instant.now().toString()
+            var runningXp = 0f
+
+            sessionsByDate.map { (date, dailySessions) ->
+                var pushups = 0
+                var squats = 0
+                var plankSeconds = 0
+                var bicepLeft = 0
+                var bicepRight = 0
+                for (session in dailySessions) {
+                    val exercise = session.exercise.lowercase().trim().replace("-", "_").replace(" ", "_")
+                    when {
+                        exercise.startsWith("pushup") -> pushups += session.reps
+                        exercise.startsWith("squat") -> squats += session.reps
+                        exercise == "plank" && !session.isManual -> plankSeconds += session.reps
+                        exercise.contains("bicep") && exercise.contains("left") -> bicepLeft += session.reps
+                        exercise.contains("bicep") && exercise.contains("right") -> bicepRight += session.reps
+                        exercise.contains("bicep") -> {
+                            bicepLeft += session.reps / 2
+                            bicepRight += (session.reps + 1) / 2
+                        }
+                    }
                 }
+                val goals = if (profile?.useCustomGoals == true) {
+                    DailyGoals(profile.customPushGoal, profile.customSquatGoal, profile.customBicepGoal)
+                } else {
+                    val levelInfo = LevelSystem.levelFromXp(runningXp)
+                    DailyGoals(levelInfo.pushGoal, levelInfo.squatGoal, 60)
+                }
+                runningXp += dailySessions.sumOf { it.totalXp.toDouble() }.toFloat()
+
+                DailyProgressEntity(
+                    date = date,
+                    pushups = pushups,
+                    squats = squats,
+                    plankSeconds = plankSeconds,
+                    bicepLeft = bicepLeft,
+                    bicepRight = bicepRight,
+                    goalsMet = pushups >= goals.push && squats >= goals.squat &&
+                        bicepLeft + bicepRight >= goals.bicep,
+                    lastUpdatedIso = updatedAt
+                )
             }
-            
-            dailyMap[date] = dp.copy(
-                pushups = push,
-                squats = squat,
-                bicepLeft = bLeft,
-                bicepRight = bRight
-            )
         }
-        
-        val sortedDates = dailyMap.keys.sorted()
-        val sessionsByDate = allSessions.groupBy { sessionDate(it.timestampIso) }
-        var runningXp = 0f
-        
-        for (d in sortedDates) {
-            val dp = dailyMap[d]!!
-            // Calculate what the level was BEFORE this day's XP is fully applied, or after.
-            // Let's use runningXp to find the goals for this specific day.
-            val pastLevelInfo = LevelSystem.levelFromXp(runningXp)
-            val pastGoals = DailyGoals(pastLevelInfo.pushGoal, pastLevelInfo.squatGoal, 60)
-            
-            // Allow custom goals if set, we'll use current custom goals as fallback for past
-            val prof = repo.getProfile()
-            val effectiveGoals = if (prof?.useCustomGoals == true) {
-                DailyGoals(prof.customPushGoal, prof.customSquatGoal, prof.customBicepGoal)
-            } else pastGoals
-            
-            val met = dp.pushups >= effectiveGoals.push &&
-                      dp.squats >= effectiveGoals.squat &&
-                      (dp.bicepLeft + dp.bicepRight) >= effectiveGoals.bicep
-                      
-            val updated = dp.copy(goalsMet = met)
-            repo.upsertDaily(updated)
-            
-            // Add today's XP to running total for next days
-            runningXp += sessionsByDate[d]?.sumOf { it.totalXp.toDouble() }?.toFloat() ?: 0f
-        }
-        
-        val date = today()
-        val streak = computeStreak()
-        val prof = repo.getProfile()
-        val totalXp = prof?.totalXp ?: 0f
-        val level = LevelSystem.levelFromXp(totalXp).level
-        val todayDp = repo.getDaily(date) ?: DailyProgressEntity(
-            date = date,
-            goalsMet = false,
-            lastUpdatedIso = java.time.Instant.now().toString()
-        )
-        publish(todayDp, level, totalXp, streak)
+        publishCurrentProgress()
     }
-    private fun sessionDate(iso: String): String {
-        return try {
-            val instant = try { java.time.OffsetDateTime.parse(iso).toInstant() } catch (_: Exception) { java.time.Instant.parse(iso) }
-            instant.atZone(IST_ZONE).toLocalDate().toString()
-        } catch (e: Exception) {
-            java.time.LocalDate.now(IST_ZONE).toString()
-        }
-    }
+
+    private fun sessionDate(iso: String): String? =
+        Utils.parseTimestamp(iso)?.atZone(IST_ZONE)?.toLocalDate()?.toString()
 }

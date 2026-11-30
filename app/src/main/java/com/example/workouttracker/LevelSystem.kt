@@ -114,7 +114,7 @@ object LevelSystem {
             "MOUNTAIN_CLIMBERS", "MOUNTAIN_CLIMBER" -> xpPerMountainClimber(rates)
             "RUSSIAN_TWISTS", "RUSSIAN_TWIST" -> xpPerRussianTwist(rates)
             "CALF_RAISES", "CALF_RAISE" -> xpPerCalfRaise(rates)
-            else -> rates?.manualRep ?: 0.1f // Default fallback
+            else -> AdditionalExercise.forName(exercise)?.baseXp(rates) ?: rates?.manualRep ?: 0.1f
         }
         val mult = rates?.multiplier ?: 1.0f
         return reps * xpPerRep * 0.75f * mult

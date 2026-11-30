@@ -53,11 +53,6 @@ class AchievementManager(context: Context) {
             prefs.edit().putStringSet(KEY_CLAIMED_IDS, claimed).apply()
             
             CoroutineScope(Dispatchers.IO).launch {
-                val profile = repo.getProfile()
-                val currentXp = profile?.totalXp ?: 0f
-                val newXp = currentXp + achievement.xpReward
-                repo.upsertProfile(newXp)
-
                 // Log SessionEntity for Notion synchronization
                 val istZone = ZoneId.of("Asia/Kolkata")
                 val now = ZonedDateTime.now(istZone)
@@ -74,6 +69,7 @@ class AchievementManager(context: Context) {
                     syncedToHealthConnect = true // Do not sync achievement as physical workout to Health Connect
                 )
                 repo.insertSession(sessionEntity)
+                val profile = repo.getProfile()
 
                 // Sync to Notion if credentials are present
                 if (profile != null && profile.notionApiKey.isNotBlank() && profile.notionDbId.isNotBlank()) {
@@ -86,7 +82,7 @@ class AchievementManager(context: Context) {
                 }
 
                 withContext(Dispatchers.Main) {
-                    onClaimed(newXp)
+                    onClaimed(repo.getProfile()?.totalXp ?: 0f)
                 }
             }
         }

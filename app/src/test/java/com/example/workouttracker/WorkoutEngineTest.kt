@@ -44,6 +44,47 @@ class WorkoutEngineTest {
         }
     }
 
+    private fun plankLandmarks() = createEmptyLandmarks().apply {
+        for (index in 11..12) this[index] = floatArrayOf(0.2f, 0.5f, 0.95f)
+        for (index in 23..24) this[index] = floatArrayOf(0.5f, 0.5f, 0.95f)
+        for (index in 27..28) this[index] = floatArrayOf(0.8f, 0.5f, 0.95f)
+    }
+
+    @Test
+    fun plankDoesNotCreditTimeWhenPoseDisappears() {
+        engine.setExerciseType(WorkoutEngine.ExerciseType.PLANK)
+        val pose = plankLandmarks()
+        feed(pose, frames = 8)
+
+        simulatedTime += 100L
+        engine.updateFromLandmarks(null, simulatedTime)
+        assertEquals("ready", engine.getLastFeedback().stage)
+        feed(pose, frames = 5)
+        assertEquals(0, engine.getReps())
+
+        feed(pose, frames = 6)
+        assertEquals(1, engine.getReps())
+    }
+
+    @Test
+    fun plankDoesNotCreditTimeWhenCameraFramesStop() {
+        engine.setExerciseType(WorkoutEngine.ExerciseType.PLANK)
+        val pose = plankLandmarks()
+        feed(pose, frames = 8)
+
+        feed(pose, frames = 1, stepMs = 2_000L)
+        assertEquals(0, engine.getReps())
+        feed(pose, frames = 10)
+        assertEquals(1, engine.getReps())
+    }
+
+    @Test
+    fun plankUsesContinuousTimeAcrossUnevenFrames() {
+        engine.setExerciseType(WorkoutEngine.ExerciseType.PLANK)
+        feed(plankLandmarks(), frames = 7, stepMs = 350L)
+        assertEquals(2, engine.getReps())
+    }
+
     // =========================================================================
     // 1. PULLUP TESTS (False positive rejection & True rep acceptance)
     // =========================================================================

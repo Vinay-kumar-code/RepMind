@@ -5,6 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.SystemClock
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,7 +40,7 @@ data class CardioMetrics(
  * Manages step counting and cardio metrics during active Walking or Running workouts.
  * Uses hardware [Sensor.TYPE_STEP_COUNTER] or [Sensor.TYPE_STEP_DETECTOR].
  *
- * Steps are ONLY counted when a workout is actively running and the app is active in foreground.
+ * Steps are counted only while the cardio service is actively tracking a workout.
  */
 class StepCounterManager(private val context: Context) : SensorEventListener {
 
@@ -77,17 +78,18 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
 
     private var workoutType: CardioWorkoutType = CardioWorkoutType.WALKING
     private var baselineSteps: Int = -1
-    private var accumulatedSteps: Int = 0
-    private var accumulatedSeconds: Long = 0
+    private var sensorSteps = 0
+    private var stepDistanceMeters = 0.0
+    private var customStrideMeters: Double? = null
+    private var accumulatedMillis = 0L
     private var segmentStartMillis: Long = 0
     private var gpsDistanceMeters: Double = 0.0
-    private var useGpsDistance: Boolean = false
 
     private var isActive: Boolean = false
     private var isPaused: Boolean = false
 
     private var timerJob: Job? = null
-    private var scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private var scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
     var startedAt: ZonedDateTime? = null
         private set
@@ -101,20 +103,21 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
      * Start a new cardio workout of the given [type].
      * Resets all metrics and begins counting steps only while active.
      */
-    fun start(type: CardioWorkoutType) {
+    fun start(type: CardioWorkoutType, strideMeters: Double? = null) {
         if (isActive) return
 
         if (!scope.isActive) {
-            scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
         }
 
         workoutType = type
+        customStrideMeters = strideMeters
+        stepDistanceMeters = 0.0
         baselineSteps = -1
-        accumulatedSteps = 0
-        accumulatedSeconds = 0
+        sensorSteps = 0
+        accumulatedMillis = 0L
         gpsDistanceMeters = 0.0
-        useGpsDistance = false
-        segmentStartMillis = System.currentTimeMillis()
+        segmentStartMillis = SystemClock.elapsedRealtime()
         isActive = true
         isPaused = false
         startedAt = ZonedDateTime.now(IST)
@@ -133,8 +136,7 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
         if (!isActive || isPaused) return
 
         isPaused = true
-        accumulatedSeconds += currentSegmentSeconds()
-        accumulatedSteps = _metrics.value.steps
+        accumulatedMillis += currentSegmentMillis()
 
         unregisterSensors()
         stopTimer()
@@ -149,12 +151,12 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
         if (!isActive || !isPaused) return
 
         if (!scope.isActive) {
-            scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
         }
 
         isPaused = false
         baselineSteps = -1 // will be re-baselined on next sensor event
-        segmentStartMillis = System.currentTimeMillis()
+        segmentStartMillis = SystemClock.elapsedRealtime()
 
         registerSensors()
         startTimer()
@@ -169,8 +171,7 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
         if (!isActive) return
 
         if (!isPaused) {
-            accumulatedSeconds += currentSegmentSeconds()
-            accumulatedSteps = _metrics.value.steps
+            accumulatedMillis += currentSegmentMillis()
         }
 
         isActive = false
@@ -188,7 +189,6 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
     fun updateGpsDistance(distanceM: Double) {
         if (!isActive || isPaused) return
         gpsDistanceMeters = distanceM
-        useGpsDistance = true
         emitMetrics()
     }
 
@@ -205,23 +205,18 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null || !isActive || isPaused) return
 
+        val count = event.values.firstOrNull() ?: return
         when (event.sensor.type) {
             Sensor.TYPE_STEP_COUNTER -> {
-                val totalDeviceSteps = event.values[0].toInt()
-                if (baselineSteps < 0) {
-                    baselineSteps = totalDeviceSteps
+                val deviceSteps = count.toInt()
+                if (baselineSteps >= 0) {
+                    addSteps((deviceSteps - baselineSteps).coerceAtLeast(0))
                 }
-                val segmentSteps = (totalDeviceSteps - baselineSteps).coerceAtLeast(0)
-                val totalSteps = accumulatedSteps + segmentSteps
-                emitMetrics(totalSteps)
+                baselineSteps = deviceSteps
             }
-            Sensor.TYPE_STEP_DETECTOR -> {
-                if (stepCounterSensor == null && event.values.isNotEmpty() && event.values[0] == 1.0f) {
-                    val totalSteps = _metrics.value.steps + 1
-                    emitMetrics(totalSteps)
-                }
-            }
+            Sensor.TYPE_STEP_DETECTOR -> if (count == 1f) addSteps(1)
         }
+        emitMetrics()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
@@ -231,18 +226,15 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
     // ── Private helpers ──────────────────────────────────────────────────
 
     private fun registerSensors() {
-        if (stepCounterSensor != null) {
-            sensorManager.registerListener(
-                this,
-                stepCounterSensor,
-                SensorManager.SENSOR_DELAY_UI
-            )
-        } else if (stepDetectorSensor != null) {
-            sensorManager.registerListener(
-                this,
-                stepDetectorSensor,
-                SensorManager.SENSOR_DELAY_UI
-            )
+        try {
+            val counterRegistered = stepCounterSensor?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            } ?: false
+            if (!counterRegistered && stepDetectorSensor != null) {
+                sensorManager.registerListener(this, stepDetectorSensor, SensorManager.SENSOR_DELAY_UI)
+            }
+        } catch (_: SecurityException) {
+            // Location can still provide distance when step permission is denied.
         }
     }
 
@@ -267,37 +259,29 @@ class StepCounterManager(private val context: Context) : SensorEventListener {
         timerJob = null
     }
 
-    private fun currentSegmentSeconds(): Long =
-        (System.currentTimeMillis() - segmentStartMillis) / 1000
+    private fun currentSegmentMillis(): Long = SystemClock.elapsedRealtime() - segmentStartMillis
 
-    private fun totalElapsedSeconds(): Long =
-        if (isPaused) accumulatedSeconds
-        else accumulatedSeconds + currentSegmentSeconds()
+    fun setWorkoutType(type: CardioWorkoutType) {
+        workoutType = type
+    }
 
-    private fun emitMetrics(steps: Int? = null) {
-        val sensorSteps = steps ?: _metrics.value.steps
-        val elapsed = totalElapsedSeconds()
+    private fun strideLength() = customStrideMeters ?: when (workoutType) {
+        CardioWorkoutType.WALKING -> STRIDE_WALKING_M
+        CardioWorkoutType.RUNNING -> STRIDE_RUNNING_M
+    }
 
-        val strideLength = when (workoutType) {
-            CardioWorkoutType.WALKING -> STRIDE_WALKING_M
-            CardioWorkoutType.RUNNING -> STRIDE_RUNNING_M
-        }
+    private fun addSteps(count: Int) {
+        sensorSteps += count
+        stepDistanceMeters += count * strideLength()
+    }
 
-        // If hardware sensor didn't report steps but GPS moved, estimate steps based on GPS distance
-        val currentSteps = if (sensorSteps == 0 && useGpsDistance && gpsDistanceMeters > 0.0) {
-            (gpsDistanceMeters / strideLength).toInt()
-        } else {
-            sensorSteps
-        }
+    private fun emitMetrics() {
+        val segmentMillis = if (isActive && !isPaused) currentSegmentMillis() else 0L
+        val elapsed = (accumulatedMillis + segmentMillis) / 1000L
 
-        val stepDistanceMeters = currentSteps * strideLength
-
-        // Prefer GPS distance if available and non-zero, otherwise step-based distance
-        val finalDistanceMeters = if (useGpsDistance && gpsDistanceMeters > 0.0) {
-            gpsDistanceMeters
-        } else {
-            stepDistanceMeters
-        }
+        val currentSteps = if (sensorSteps > 0) sensorSteps else (gpsDistanceMeters / strideLength()).toInt()
+        val distance = if (gpsDistanceMeters > 0.0) gpsDistanceMeters else stepDistanceMeters
+        val finalDistanceMeters = maxOf(_metrics.value.distanceMeters, distance)
 
         val distanceKm = finalDistanceMeters / 1000.0
 

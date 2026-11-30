@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,8 +48,11 @@ import com.example.workouttracker.WorkoutEngine.ExerciseType
 import com.example.workouttracker.alarm.*
 import com.example.workouttracker.db.SessionEntity
 import com.example.workouttracker.db.SessionRepository
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -56,13 +61,22 @@ import java.time.*
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+private enum class SettingsSection(val title: String, val summary: String) {
+    WORKOUTS("Workouts", "Manual logging, camera overlay and route maps"),
+    GOALS("Goals and reminders", "Daily targets, workout alarm, streaks and XP"),
+    HEALTH("Health Connect", "Permissions, steps and workout sync"),
+    BACKUPS("Backups and integrations", "JSON backups and Notion"),
+    COMMUNITY("Sharing and competitions", "Profile cards and optional public rankings"),
+    APPEARANCE("Appearance", "Theme and system colors")
+}
+
 private data class BottomDest(val route: String, val label: String, val icon: ImageVector)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
-fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
+fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences, openCardioRequest: Int = 0) {
     val nav = rememberNavController()
-    val appScope = remember { CoroutineScope(Dispatchers.Main) }
+    val appScope = rememberCoroutineScope()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -72,7 +86,24 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
     val progressManager = remember { ProgressManager(repo, appScope, streakPrefs) }
     val manualWorkoutPrefs = remember { ManualWorkoutPreferences(context) }
     val xpPrefs = remember { XpPreferences(context) }
-    val stepCounterManager = remember { StepCounterManager(context) }
+    val community = remember { CommunityClient(context, repo) }
+    val publicSettings by community.settings.collectAsState()
+    val cardioState by CardioRuntime.state.collectAsState()
+    val workoutPins = remember { WorkoutPins(context) }
+    val pinnedWorkouts by workoutPins.ids.collectAsState()
+    var requestedManualWorkout by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsEntry by rememberSaveable { mutableStateOf<SettingsSection?>(null) }
+
+    fun openSettings(section: SettingsSection? = null) {
+        settingsEntry = section
+        nav.navigate("settings") { launchSingleTop = true }
+    }
+
+    LaunchedEffect(publicSettings.enabled) {
+        if (publicSettings.enabled) {
+            repo.observeSessions().drop(1).debounce(1500).collect { community.sync() }
+        }
+    }
     
     val dailyState by progressManager.dailyState.collectAsState()
     val themeMode by themePrefs.themeMode.collectAsState()
@@ -96,67 +127,61 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
     var mapsApiKey by remember { mutableStateOf("") }
 
     // Settings State
-    var showLandmarks by remember { mutableStateOf(false) }
+    val showLandmarks by themePrefs.showLandmarks.collectAsState()
 
     // Health Connect
     val healthConnectManager = remember { HealthConnectManager(context, repo) }
-    var hcConnected by remember { mutableStateOf(false) }
+    var hcAccess by remember { mutableStateOf(HealthConnectAccess()) }
+    var hcAvailable by remember { mutableStateOf(healthConnectManager.isSupported) }
     var hcStepsToday by remember { mutableStateOf(0L) }
+    var reconciledStepDay by remember { mutableStateOf<LocalDate?>(null) }
 
-    val hcPermissionLauncher = rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
-    ) { grantedMap ->
-        val grantedCount = grantedMap.count { it.value }
-        if (grantedCount > 0) {
-            hcConnected = true
-            appScope.launch(Dispatchers.IO) {
-                try {
-                    hcStepsToday = healthConnectManager.getTodaySteps()
-                    healthConnectManager.syncFromHealthConnect(xpRates)
-                    
-                    val newProf = repo.getProfile()
-                    withContext(Dispatchers.Main) {
-                        profileXp = newProf?.totalXp ?: 0f
-                        levelInfo = LevelSystem.levelFromXp(profileXp)
-                        progressManager.recalculateDailyProgress()
-                        progressManager.load(levelInfo, profileXp, newProf)
-                    }
-                } catch (e: Throwable) {
-                    e.printStackTrace()
-                }
+    suspend fun refreshHealth(importWorkouts: Boolean) {
+        try {
+            hcAvailable = healthConnectManager.isSupported
+            val access = healthConnectManager.access()
+            hcAccess = access
+            hcStepsToday = if (access.readsSteps) healthConnectManager.getTodaySteps() else 0L
+            val yesterday = LocalDate.now(HealthConnectManager.STEP_ZONE).minusDays(1)
+            var stepsReconciled = false
+            if (access.readsSteps && reconciledStepDay != yesterday) {
+                stepsReconciled = healthConnectManager.syncCompleteStepDay(yesterday, xpRates)
+                if (stepsReconciled) reconciledStepDay = yesterday
             }
+            if (importWorkouts && access.readsWorkouts) healthConnectManager.syncFromHealthConnect(xpRates)
+            if (stepsReconciled || (importWorkouts && access.readsWorkouts)) {
+                profileXp = repo.getProfile()?.totalXp ?: 0f
+                levelInfo = LevelSystem.levelFromXp(profileXp)
+                progressManager.recalculateDailyProgress()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            android.util.Log.w("WorkoutApp", "Health Connect refresh stopped", error)
         }
     }
 
-    // Auto refresh Health Connect permissions on app resume & schedule nightly step sync
+    val healthConnectPermissionContract = remember { PermissionController.createRequestPermissionResultContract() }
+    val hcPermissionLauncher = rememberLauncherForActivityResult(healthConnectPermissionContract) {
+        appScope.launch { refreshHealth(importWorkouts = true) }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                StepSyncScheduler.scheduleDailySync(context)
-                if (healthConnectManager.isSupported) {
-                    appScope.launch(Dispatchers.IO) {
-                        val hasPerms = healthConnectManager.hasPermissions()
-                        val steps = if (hasPerms) healthConnectManager.getTodaySteps() else 0L
-                        withContext(Dispatchers.Main) {
-                            hcConnected = hasPerms
-                            if (hasPerms) {
-                                hcStepsToday = steps
-                            }
-                        }
-                    }
-                }
+                appScope.launch { community.sync() }
+                appScope.launch { refreshHealth(importWorkouts = false) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
+        CardioRuntime.restore(context)
         try {
             StepSyncScheduler.scheduleDailySync(context)
-            val currentProf = withContext(Dispatchers.IO) { repo.getProfile() }
+            val currentProf = repo.reconcileProfileXp()
             profileXp = currentProf?.totalXp ?: 0f
             levelInfo = LevelSystem.levelFromXp(profileXp)
             profileName = currentProf?.name ?: ""
@@ -172,22 +197,12 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     context.applicationInfo.metaData?.putString("com.google.android.geo.API_KEY", mapsApiKey)
                 } catch (_: Exception) {}
             }
-            progressManager.load(levelInfo, profileXp, currentProf)
+            progressManager.recalculateDailyProgress()
             startDestination = if (profileName.isBlank()) "onboarding" else "dashboard"
 
-            if (healthConnectManager.isSupported) {
-                try {
-                    hcConnected = healthConnectManager.hasPermissions()
-                    if (hcConnected) {
-                        hcStepsToday = healthConnectManager.getTodaySteps()
-                        healthConnectManager.syncFromHealthConnect(xpRates)
-                        if (notionApiKey.isNotEmpty() && notionDbId.isNotEmpty()) {
-                            NotionSyncManager(repo).syncUnsyncedSessions(notionApiKey, notionDbId)
-                        }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+            refreshHealth(importWorkouts = true)
+            if (hcAccess.readsWorkouts && notionApiKey.isNotBlank() && notionDbId.isNotBlank()) {
+                NotionSyncManager(repo).syncUnsyncedSessions(notionApiKey, notionDbId)
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -195,68 +210,44 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
         }
     }
 
-    // Rep tracking variables lifted outside listener so both listener and reset callback can access
-    val engine = remember {
-        var lastPush = 0
-        var lastSquat = 0
-        var sessionAddedXp = 0f
-        var lastBicepLeft = 0
-        var lastBicepRight = 0
-        lateinit var ref: WorkoutEngine
-        ref = WorkoutEngine(object : WorkoutEngine.Listener {
-            override fun onRepCountUpdated(reps: Int) {}
-            override fun onXpUpdated(totalXp: Float) {}
-            override fun onRepLogged(repIndex: Int, timestampMs: Long, xpEarned: Float) {
-                when (ref.getExerciseType()) {
-                    ExerciseType.PUSHUP -> {
-                        val diff = repIndex - lastPush
-                        if (diff > 0) { progressManager.recordPushups(diff, levelInfo, profileXp); lastPush = repIndex }
-                    }
-                    ExerciseType.SQUAT -> {
-                        val diff = repIndex - lastSquat
-                        if (diff > 0) { progressManager.recordSquats(diff, levelInfo, profileXp); lastSquat = repIndex }
-                    }
-                    ExerciseType.BICEP_LEFT -> {
-                        val diff = repIndex - lastBicepLeft
-                        if (diff > 0) { progressManager.recordBicepLeft(diff, levelInfo, profileXp); lastBicepLeft = repIndex }
-                    }
-                    ExerciseType.BICEP_RIGHT -> {
-                        val diff = repIndex - lastBicepRight
-                        if (diff > 0) { progressManager.recordBicepRight(diff, levelInfo, profileXp); lastBicepRight = repIndex }
-                    }
-                    else -> {}
-                }
-                appScope.launch {
-                    val sessionXp = ref.getTotalXp()
-                    val delta = sessionXp - sessionAddedXp
-                    if (delta > 0f) {
-                        sessionAddedXp = sessionXp
-                        profileXp += delta
-                        withContext(Dispatchers.IO) { repo.upsertProfile(profileXp) }
-                        val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
-                        val newLevel = LevelSystem.levelFromXp(profileXp)
-                        val leveled = newLevel.level > levelInfo.level
-                        if (leveled) showLevelUp = true
-                        levelInfo = newLevel
-                        progressManager.updateGoals(newLevel, profileXp, newProf)
-                    }
-                }
-            }
-        })
-        ref.addResetListener {
-            lastPush = 0; lastSquat = 0; lastBicepLeft = 0; lastBicepRight = 0; sessionAddedXp = 0f
-        }
-        ref
-    }
+    val engine = remember { WorkoutEngine() }
 
     // Keep engine's xpRates synced
     LaunchedEffect(xpRates) {
         engine.xpRates = xpRates
     }
 
+    suspend fun saveCardioWorkout(session: SessionEntity) {
+        repo.saveCompletedCardio(session)
+        appScope.launch {
+            profileXp = repo.getProfile()?.totalXp ?: 0f
+            levelInfo = LevelSystem.levelFromXp(profileXp)
+            progressManager.recalculateDailyProgress()
+            if (hcAccess.writesWorkouts) {
+                healthConnectManager.syncToHealthConnect()
+                hcStepsToday = healthConnectManager.getTodaySteps()
+            }
+        }
+    }
+
     if (startDestination == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
+    }
+
+    fun openCardio(type: CardioWorkoutType) {
+        val activeType = CardioRuntime.state.value.configuration?.type ?: type
+        val route = if (activeType == CardioWorkoutType.WALKING) "cardio_walking" else "cardio_running"
+        nav.navigate(route) { launchSingleTop = true }
+    }
+    var handledCardioRequest by rememberSaveable { mutableStateOf(0) }
+    LaunchedEffect(openCardioRequest, cardioState.configuration, startDestination) {
+        if (openCardioRequest > handledCardioRequest) {
+            cardioState.configuration?.let {
+                handledCardioRequest = openCardioRequest
+                openCardio(it.type)
+            }
+        }
     }
 
     val bottomDestinations = listOf(
@@ -266,7 +257,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
         BottomDest("settings", "Settings", Icons.Default.Settings)
     )
 
-    val hideBottomBarRoutes = setOf("session", "onboarding", "cardio_walking", "cardio_running")
+    val hideBottomBarRoutes = setOf("session", "onboarding", "cardio_walking", "cardio_running", "training", "records", "community")
     val backStack by nav.currentBackStackEntryAsState()
     val showBottomBar = backStack?.destination?.route !in hideBottomBarRoutes
 
@@ -279,7 +270,12 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     bottomDestinations.forEach { dest ->
                         NavigationBarItem(
                             selected = current == dest.route,
-                            onClick = { if (current != dest.route) nav.navigate(dest.route) { launchSingleTop = true; popUpTo("dashboard") { saveState = true } } },
+                            onClick = {
+                                if (current != dest.route) {
+                                    if (dest.route == "settings") settingsEntry = null
+                                    nav.navigate(dest.route) { launchSingleTop = true; popUpTo("dashboard") { saveState = true } }
+                                }
+                            },
                             icon = { Icon(dest.icon, contentDescription = dest.label) },
                             label = { Text(dest.label) }
                         )
@@ -293,7 +289,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                 Surface(
                     color = Color(0xFFD32F2F),
                     shape = RoundedCornerShape(0.dp),
-                    modifier = Modifier.fillMaxWidth().clickable { nav.navigate("settings") }
+                    modifier = Modifier.fillMaxWidth().clickable { openSettings(SettingsSection.GOALS) }
                 ) {
                     Row(
                         Modifier.padding(horizontal = 16.dp, vertical = 12.dp).fillMaxWidth(),
@@ -305,7 +301,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                             Text("Auto-track your target workouts to dismiss!", color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp)
                         }
                         Button(
-                            onClick = { nav.navigate("settings") },
+                            onClick = { openSettings(SettingsSection.GOALS) },
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFFD32F2F)),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
@@ -332,17 +328,23 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                         dailyState = dailyState,
                         levelInfo = levelInfo,
                         userName = profileName,
-                        onNavigateToSettings = { nav.navigate("settings") },
+                        onNavigateToSettings = { openSettings() },
                         progressManager = progressManager
                     )
                 }
                 composable("workouts") {
-                    WorkoutsScreen(
+                    WorkoutLibraryScreen(
+                        pinnedIds = pinnedWorkouts,
+                        onPin = workoutPins::toggle,
+                        onManual = { name ->
+                            requestedManualWorkout = name
+                            openSettings(SettingsSection.WORKOUTS)
+                        },
                         onStart = { type -> engine.setExerciseType(type); nav.navigate("session") },
-                        onStartCardio = { type ->
-                            if (type == CardioWorkoutType.WALKING) nav.navigate("cardio_walking")
-                            else nav.navigate("cardio_running")
-                        }
+                        onStartCardio = ::openCardio,
+                        onPlan = { nav.navigate("training") },
+                        onRecords = { nav.navigate("records") },
+                        cardioState = cardioState
                     )
                 }
                 composable("profile") { 
@@ -351,8 +353,8 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                         levelInfo = levelInfo, 
                         repo = repo, 
                         todaySteps = hcStepsToday,
-                        isHealthConnectAvailable = healthConnectManager.isSupported,
-                        isHealthConnectConnected = hcConnected,
+                        isHealthConnectAvailable = hcAvailable,
+                        isHealthConnectConnected = hcAccess.readsSteps,
                         healthConnectManager = healthConnectManager,
                         achievementManager = achievementManager,
                         streakPrefs = streakPrefs,
@@ -361,7 +363,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                         onXpEarned = { newXp ->
                             profileXp = newXp
                             levelInfo = LevelSystem.levelFromXp(newXp)
-                            progressManager.load(levelInfo, newXp, null)
+                            progressManager.load()
                         },
                         onViewHistory = { nav.navigate("history") },
                         onStreakUpdated = {
@@ -373,6 +375,14 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                 }
                 composable("settings") {
                     var showManualDialog by remember { mutableStateOf(false) }
+                    var manualExercise by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(requestedManualWorkout) {
+                        requestedManualWorkout?.let {
+                            manualExercise = it
+                            showManualDialog = true
+                            requestedManualWorkout = null
+                        }
+                    }
                     var highestStreak by remember { mutableStateOf(0) }
                     
                     LaunchedEffect(Unit) {
@@ -397,19 +407,21 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     }
                     
                     SettingsScreen(
+                        initialSection = settingsEntry,
                         showLandmarks = showLandmarks,
                         themeMode = themeMode,
                         useMaterialYou = useMaterialYou,
-                        isHealthConnectAvailable = healthConnectManager.isSupported,
-                        isHealthConnectConnected = hcConnected,
+                        isHealthConnectAvailable = hcAvailable,
+                        healthAccess = hcAccess,
                         hardAlarmManager = hardAlarmManager,
                         alarmConfig = alarmConfig,
                         streakPrefs = streakPrefs,
                         streakInfo = streakInfo,
                         repo = repo,
+                        onOpenCommunity = { nav.navigate("community") },
                     onConnectHealthConnect = { 
                         try {
-                            hcPermissionLauncher.launch(healthConnectManager.permissions.toTypedArray())
+                            hcPermissionLauncher.launch(healthConnectManager.permissions)
                         } catch (e: Exception) {
                             Toast.makeText(context, "Could not open Health Connect permissions: ${e.message}", Toast.LENGTH_LONG).show()
                         }
@@ -417,7 +429,9 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     onSyncToHealthConnect = { showDialog -> 
                         appScope.launch(Dispatchers.IO) {
                             val res = healthConnectManager.syncToHealthConnect()
+                            val newSteps = healthConnectManager.getTodaySteps()
                             withContext(Dispatchers.Main) {
+                                hcStepsToday = newSteps
                                 if (res.isSuccess) showDialog("Export Success", "Exported ${res.getOrNull()} sessions to Health Connect.")
                                 else showDialog("Export Failed", res.exceptionOrNull()?.message ?: "Unknown error")
                             }
@@ -431,7 +445,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                                 profileXp = newProf?.totalXp ?: 0f
                                 levelInfo = LevelSystem.levelFromXp(profileXp)
                                 progressManager.recalculateDailyProgress()
-                                progressManager.load(levelInfo, profileXp, newProf)
+                                progressManager.load()
                                 if (res.isSuccess) {
                                     showDialog("Import Success", "Imported ${res.getOrNull()} sessions from Health Connect.")
                                 } else {
@@ -453,10 +467,8 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                         customBicepGoal = bicep
                         appScope.launch(Dispatchers.IO) {
                             repo.updateCustomGoals(useCustom, push, squat, bicep)
-                            val newProf = repo.getProfile()
+                            progressManager.recalculateDailyProgress()
                             withContext(Dispatchers.Main) {
-                                progressManager.updateGoals(levelInfo, profileXp, newProf)
-                                progressManager.recalculateDailyProgress()
                                 Toast.makeText(context, "Daily goals updated", Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -472,7 +484,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     },
                     notionApiKey = notionApiKey,
                     notionDbId = notionDbId,
-                    onToggleLandmarks = { showLandmarks = it },
+                    onToggleLandmarks = themePrefs::setShowLandmarks,
                     onExportJson = { uri ->
                         appScope.launch(Dispatchers.IO) {
                             try {
@@ -488,16 +500,33 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                                     obj.put("totalXp", s.totalXp.toDouble())
                                     obj.put("syncedToNotion", s.syncedToNotion)
                                     obj.put("isManual", s.isManual)
+                                    obj.put("syncedToHealthConnect", s.syncedToHealthConnect)
+                                    obj.put("distanceMeters", s.distanceMeters)
+                                    obj.put("caloriesBurned", s.caloriesBurned)
+                                    obj.put("loadKg", s.loadKg)
+                                    obj.put("effort", s.effort)
+                                    obj.put("workoutMode", s.workoutMode)
+                                    obj.put("tags", s.tags)
+                                    obj.put("routeJson", s.routeJson)
+                                    obj.put("intervalsJson", s.intervalsJson)
+                                    obj.put("walkingSteps", s.walkingSteps)
+                                    obj.put("runningMeters", s.runningMeters)
+                                    obj.put("healthConnectRecordId", s.healthConnectRecordId)
+                                    obj.put("pendingHealthMetrics", s.pendingHealthMetrics)
                                     jsonArray.put(obj)
                                 }
-                                context.contentResolver.openOutputStream(uri)?.use { out ->
+                                val output = context.contentResolver.openOutputStream(uri)
+                                    ?: throw java.io.IOException("Couldn't open the backup file")
+                                output.use { out ->
                                     out.write(jsonArray.toString(2).toByteArray(Charsets.UTF_8))
                                 }
                                 withContext(Dispatchers.Main) {
                                     Toast.makeText(context, "Exported successfully", Toast.LENGTH_SHORT).show()
                                 }
                             } catch (e: Exception) {
-                                e.printStackTrace()
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                                }
                             }
                         }
                     },
@@ -508,45 +537,53 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                                     it.readBytes().toString(Charsets.UTF_8)
                                 } ?: ""
                                 val jsonArray = org.json.JSONArray(jsonString)
-                                val existing = repo.getAllSessions()
-                                val existingMap = existing.associateBy { it.timestampIso }
-                                
-                                var imported = 0
-                                var skipped = 0
-                                var addedXp = 0f
-                                
-                                for (i in 0 until jsonArray.length()) {
-                                    val obj = jsonArray.getJSONObject(i)
-                                    val ts = obj.getString("timestampIso")
-                                    if (existingMap.containsKey(ts)) {
-                                        skipped++
-                                    } else {
-                                        val s = SessionEntity(
-                                            timestampIso = ts,
-                                            exercise = obj.getString("exercise"),
-                                            reps = obj.getInt("reps"),
-                                            durationSeconds = obj.getDouble("durationSeconds").toFloat(),
-                                            totalXp = obj.getDouble("totalXp").toFloat(),
-                                            syncedToNotion = obj.optBoolean("syncedToNotion", false),
-                                            isManual = obj.optBoolean("isManual", false)
-                                        )
-                                        repo.insertSession(s)
-                                        addedXp += s.totalXp
-                                        imported++
-                                    }
+                                val sessions = (0 until jsonArray.length()).map { index ->
+                                    val obj = jsonArray.getJSONObject(index)
+                                    val timestamp = obj.getString("timestampIso")
+                                    require(Utils.parseTimestamp(timestamp) != null) { "Invalid workout date" }
+                                    val reps = obj.getInt("reps")
+                                    val duration = obj.getDouble("durationSeconds").toFloat()
+                                    val xp = obj.getDouble("totalXp").toFloat()
+                                    val distance = obj.optDouble("distanceMeters", 0.0)
+                                    val calories = obj.optDouble("caloriesBurned", 0.0)
+                                    require(reps >= 0 && duration.isFinite() && duration >= 0f &&
+                                        xp.isFinite() && xp >= 0f && distance.isFinite() && distance >= 0.0 &&
+                                        calories.isFinite() && calories >= 0.0) { "Invalid workout metrics" }
+                                    SessionEntity(
+                                        timestampIso = timestamp,
+                                        exercise = obj.getString("exercise"),
+                                        reps = reps,
+                                        durationSeconds = duration,
+                                        totalXp = xp,
+                                        syncedToNotion = obj.optBoolean("syncedToNotion", false),
+                                        isManual = obj.optBoolean("isManual", false),
+                                        syncedToHealthConnect = obj.optBoolean("syncedToHealthConnect", false),
+                                        distanceMeters = distance,
+                                        caloriesBurned = calories,
+                                        loadKg = obj.optDouble("loadKg").takeIf { it.isFinite() && it in 0.0..2_000.0 },
+                                        effort = obj.optInt("effort").takeIf { it in 1..10 },
+                                        workoutMode = obj.optString("workoutMode").takeIf { WorkoutMode.labelOf(it) != null }.orEmpty(),
+                                        tags = normalizeTags(obj.optString("tags")),
+                                        routeJson = obj.optString("routeJson").takeIf { it.length <= 500_000 }.orEmpty(),
+                                        intervalsJson = obj.optString("intervalsJson").takeIf { it.length <= 5_000 }.orEmpty(),
+                                        walkingSteps = obj.optInt("walkingSteps", -1).takeIf { it >= 0 },
+                                        runningMeters = obj.optDouble("runningMeters").takeIf { it.isFinite() && it >= 0 },
+                                        healthConnectRecordId = if (obj.isNull("healthConnectRecordId")) null
+                                            else obj.optString("healthConnectRecordId").takeIf { it.isNotBlank() },
+                                        pendingHealthMetrics = obj.optInt("pendingHealthMetrics", 0).coerceIn(0, 7)
+                                    )
                                 }
-                                
+                                val imported = repo.importSessions(sessions)
+                                val skipped = sessions.size - imported
+
                                 if (imported > 0) {
-                                    val currentProf = repo.getProfile()
-                                    val currentXp = currentProf?.totalXp ?: 0f
-                                    repo.upsertProfile(currentXp + addedXp)
                                     progressManager.recalculateDailyProgress()
                                     
                                     withContext(Dispatchers.Main) {
                                         val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
                                         profileXp = newProf?.totalXp ?: 0f
                                         levelInfo = LevelSystem.levelFromXp(profileXp)
-                                        progressManager.load(levelInfo, profileXp, newProf)
+                                        progressManager.load()
                                         Toast.makeText(context, "Imported $imported workouts ($skipped skipped)", Toast.LENGTH_LONG).show()
                                     }
                                 } else {
@@ -562,7 +599,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                             }
                         }
                     },
-                    onOpenManualEntry = { showManualDialog = true },
+                    onOpenManualEntry = { manualExercise = null; showManualDialog = true },
                     onSaveNotionKeys = { key, db ->
                         notionApiKey = key
                         notionDbId = db
@@ -589,7 +626,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                                 val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
                                 profileXp = newProf?.totalXp ?: 0f
                                 levelInfo = LevelSystem.levelFromXp(profileXp)
-                                progressManager.load(levelInfo, profileXp, newProf)
+                                progressManager.load()
                                 onShowDialog("Retrieve Successful", "Retrieved $count sessions from Notion.")
                             } else {
                                 onShowDialog("Retrieve Failed", "${result.exceptionOrNull()?.message}")
@@ -628,51 +665,59 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                 
                 if (showManualDialog) {
                     ManualEntryDialog(
+                        initialExercise = manualExercise,
                         manualWorkoutPrefs = manualWorkoutPrefs,
                         xpRates = xpRates,
                         onDismiss = { showManualDialog = false },
-                        onSave = { exercise, reps, durationMins, isCustom, isDurationBased, dateMs ->
+                        onSave = { exercise, reps, durationSeconds, isCustom, isDurationBased, selectedDate, details ->
                             showManualDialog = false
-                            val xpEarned = if (isCustom) {
-                                if (isDurationBased) LevelSystem.xpForManualDuration(durationMins, xpRates) 
+                            val xpEarned = if (AdditionalExercise.forName(exercise)?.timed == true && !isCustom) {
+                                LevelSystem.xpForStandardExercise(exercise, durationSeconds, xpRates)
+                            } else if (isCustom) {
+                                if (isDurationBased) LevelSystem.xpForManualDuration(durationSeconds / 60, xpRates)
                                 else LevelSystem.xpForManualReps(reps, xpRates)
                             } else {
-                                if (isDurationBased) LevelSystem.xpForManualDuration(durationMins, xpRates)
+                                if (isDurationBased) LevelSystem.xpForManualDuration(durationSeconds / 60, xpRates)
                                 else LevelSystem.xpForStandardExercise(exercise, reps, xpRates)
                             }
                             
                             appScope.launch(Dispatchers.IO) {
                                 val istZone = ZoneId.of("Asia/Kolkata")
-                                val isoTime = dateMs?.let { 
-                                    Instant.ofEpochMilli(it).atZone(istZone).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME) 
-                                } ?: ZonedDateTime.now(istZone).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                                val isoTime = (selectedDate?.atStartOfDay(istZone) ?: ZonedDateTime.now(istZone))
+                                    .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
                                 
-                                val entity = SessionEntity(
+                                val entity = details.applyTo(SessionEntity(
                                     timestampIso = isoTime,
                                     exercise = exercise,
                                     reps = reps,
-                                    durationSeconds = (durationMins * 60).toFloat(),
+                                    durationSeconds = durationSeconds.toFloat(),
                                     totalXp = xpEarned,
                                     syncedToNotion = false,
                                     isManual = true
-                                )
+                                ))
                                 repo.insertSession(entity)
-                                val currentProf = repo.getProfile()
-                                val currentXp = currentProf?.totalXp ?: 0f
-                                repo.upsertProfile(currentXp + xpEarned)
                                 progressManager.recalculateDailyProgress()
                                 
                                 withContext(Dispatchers.Main) {
                                     val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
                                     profileXp = newProf?.totalXp ?: 0f
                                     levelInfo = LevelSystem.levelFromXp(profileXp)
-                                    progressManager.load(levelInfo, profileXp, newProf)
+                                    progressManager.load()
                                     Toast.makeText(context, "Added manual workout: $exercise", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
                     )
                 }
+            }
+            composable("training") {
+                WeeklyTrainingScreen(repo) { nav.popBackStack() }
+            }
+            composable("records") {
+                PersonalRecordsScreen(repo) { nav.popBackStack() }
+            }
+            composable("community") {
+                CommunitySettingsScreen(community) { nav.popBackStack() }
             }
             composable("history") {
                 HistoryScreen(
@@ -684,7 +729,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                             val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
                             profileXp = newProf?.totalXp ?: 0f
                             levelInfo = LevelSystem.levelFromXp(profileXp)
-                            progressManager.load(levelInfo, profileXp, newProf)
+                            progressManager.load()
                         }
                     },
                     onBack = { nav.popBackStack() }
@@ -693,6 +738,7 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
             composable("session") {
                 WorkoutSessionScreen(
                     repo = repo,
+                    pinnedWorkouts = pinnedWorkouts,
                     progressManager = progressManager,
                     xpPrefs = xpPrefs,
                     onBack = { nav.popBackStack() },
@@ -700,12 +746,13 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
                     performanceSettings = PerformanceSettings(showLandmarks = showLandmarks),
                     dailyState = dailyState,
                     onExerciseChange = { engine.setExerciseType(it) },
-                    onSessionSaved = { addedXp ->
+                    onSessionSaved = {
                         appScope.launch {
                             val newProf = withContext(Dispatchers.IO) { repo.getProfile() }
                             profileXp = newProf?.totalXp ?: 0f
-                            levelInfo = LevelSystem.levelFromXp(profileXp)
-                            progressManager.load(levelInfo, profileXp, newProf)
+                            val newLevel = LevelSystem.levelFromXp(profileXp)
+                            if (newLevel.level > levelInfo.level) showLevelUp = true
+                            levelInfo = newLevel
                         }
                     }
                 )
@@ -713,96 +760,18 @@ fun WorkoutApp(repo: SessionRepository, themePrefs: ThemePreferences) {
             composable("cardio_walking") {
                 CardioWorkoutScreen(
                     workoutType = CardioWorkoutType.WALKING,
-                    stepCounterManager = stepCounterManager,
                     xpRates = xpRates,
                     mapsApiKey = mapsApiKey,
-                    onOpenSettings = { nav.navigate("settings") },
-                    onSessionSaved = { steps, distanceMeters, durationSeconds, caloriesBurned, earnedXp ->
-                        appScope.launch {
-                            val istZone = ZoneId.of("Asia/Kolkata")
-                            val now = ZonedDateTime.now(istZone)
-                            val timestampIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-                            val session = SessionEntity(
-                                timestampIso = timestampIso,
-                                exercise = "Walking",
-                                reps = steps,
-                                durationSeconds = durationSeconds.toFloat(),
-                                totalXp = earnedXp,
-                                distanceMeters = distanceMeters,
-                                caloriesBurned = caloriesBurned,
-                                isManual = false
-                            )
-                            repo.insertSession(session)
-                            val prof = withContext(Dispatchers.IO) { repo.getProfile() }
-                            val currentXp = prof?.totalXp ?: 0f
-                            val newXp = currentXp + earnedXp
-                            repo.upsertProfile(newXp)
-                            profileXp = newXp
-                            levelInfo = LevelSystem.levelFromXp(newXp)
-                            progressManager.load(levelInfo, newXp, prof)
-                            progressManager.recalculateDailyProgress()
-
-                            // Auto-sync walking session to Health Connect
-                            if (healthConnectManager.isSupported && hcConnected) {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        healthConnectManager.syncToHealthConnect()
-                                        hcStepsToday = healthConnectManager.getTodaySteps()
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                            }
-                        }
-                    },
+                    onSessionSaved = ::saveCardioWorkout,
                     onBack = { nav.popBackStack() }
                 )
             }
             composable("cardio_running") {
                 CardioWorkoutScreen(
                     workoutType = CardioWorkoutType.RUNNING,
-                    stepCounterManager = stepCounterManager,
                     xpRates = xpRates,
                     mapsApiKey = mapsApiKey,
-                    onOpenSettings = { nav.navigate("settings") },
-                    onSessionSaved = { steps, distanceMeters, durationSeconds, caloriesBurned, earnedXp ->
-                        appScope.launch {
-                            val istZone = ZoneId.of("Asia/Kolkata")
-                            val now = ZonedDateTime.now(istZone)
-                            val timestampIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-                            val session = SessionEntity(
-                                timestampIso = timestampIso,
-                                exercise = "Running",
-                                reps = steps,
-                                durationSeconds = durationSeconds.toFloat(),
-                                totalXp = earnedXp,
-                                distanceMeters = distanceMeters,
-                                caloriesBurned = caloriesBurned,
-                                isManual = false
-                            )
-                            repo.insertSession(session)
-                            val prof = withContext(Dispatchers.IO) { repo.getProfile() }
-                            val currentXp = prof?.totalXp ?: 0f
-                            val newXp = currentXp + earnedXp
-                            repo.upsertProfile(newXp)
-                            profileXp = newXp
-                            levelInfo = LevelSystem.levelFromXp(newXp)
-                            progressManager.load(levelInfo, newXp, prof)
-                            progressManager.recalculateDailyProgress()
-
-                            // Auto-sync running session to Health Connect
-                            if (healthConnectManager.isSupported && hcConnected) {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        healthConnectManager.syncToHealthConnect()
-                                        hcStepsToday = healthConnectManager.getTodaySteps()
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                            }
-                        }
-                    },
+                    onSessionSaved = ::saveCardioWorkout,
                     onBack = { nav.popBackStack() }
                 )
             }
@@ -833,127 +802,19 @@ private fun OnboardingScreen(onContinue: (String) -> Unit) {
 }
 
 @Composable
-private fun WorkoutsScreen(
-    onStart: (ExerciseType) -> Unit,
-    onStartCardio: (CardioWorkoutType) -> Unit
-) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-            .padding(top = 48.dp, bottom = 16.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        MotivationCard()
-        Text("Choose Workout", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        
-        Text("Outdoor & Cardio (GPS & Steps)", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        CardioWorkoutCard(
-            title = "Walking",
-            desc = "Track outdoor walk, live steps, route & calories",
-            icon = Icons.Default.DirectionsWalk,
-            accentColor = Color(0xFF10B981),
-            onClick = { onStartCardio(CardioWorkoutType.WALKING) }
-        )
-        CardioWorkoutCard(
-            title = "Running",
-            desc = "Track outdoor run, pace, distance & cadence",
-            icon = Icons.Default.DirectionsRun,
-            accentColor = Color(0xFFFF5722),
-            onClick = { onStartCardio(CardioWorkoutType.RUNNING) }
-        )
-
-        Text("Essentials & Strength", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        WorkoutCard("Pushups", "Upper body strength & chest focus", ExerciseType.PUSHUP, onStart)
-        WorkoutCard("Squats", "Lower body explosive power & quads", ExerciseType.SQUAT, onStart)
-        WorkoutCard("Lunges", "Leg strength, balance & hip mobility", ExerciseType.LUNGES, onStart)
-        WorkoutCard("Glute Bridges", "Posterior chain & glute activation", ExerciseType.GLUTE_BRIDGES, onStart)
-        WorkoutCard("Calf Raises", "Lower leg strength & ankle plantarflexion", ExerciseType.CALF_RAISES, onStart)
-        
-        Text("Arms & Upper Body", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        WorkoutCard("Bicep Curl - Left", "Isolate left arm bicep contraction", ExerciseType.BICEP_LEFT, onStart)
-        WorkoutCard("Bicep Curl - Right", "Isolate right arm bicep contraction", ExerciseType.BICEP_RIGHT, onStart)
-        WorkoutCard("Shoulder Press", "Overhead deltoid strength", ExerciseType.SHOULDER_PRESS, onStart)
-        WorkoutCard("Lateral Raises", "Shoulder definition & side delts", ExerciseType.LATERAL_RAISES, onStart)
-        WorkoutCard("Tricep Dips", "Tricep lockout & arm extension", ExerciseType.TRICEP_DIPS, onStart)
-        WorkoutCard("Pullups", "Back lats and upper body pull", ExerciseType.PULLUP, onStart)
-        
-        Text("Core & Stability", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        WorkoutCard("Plank ⏱️", "Isometric hold duration & straight-line posture", ExerciseType.PLANK, onStart)
-        WorkoutCard("Crunches", "Abdominal core compression", ExerciseType.CRUNCHES, onStart)
-        WorkoutCard("Leg Raises", "Lower abs & hip flexor control", ExerciseType.LEG_RAISES, onStart)
-        WorkoutCard("Russian Twists", "Rotational core strength & oblique power", ExerciseType.RUSSIAN_TWISTS, onStart)
-        
-        Text("Cardio & Agility", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        WorkoutCard("Burpees", "Full body explosive conditioning & cardio", ExerciseType.BURPEES, onStart)
-        WorkoutCard("Mountain Climbers", "Dynamic core drive & cardiovascular endurance", ExerciseType.MOUNTAIN_CLIMBERS, onStart)
-        WorkoutCard("High Knees", "High-intensity cardio & sprint power", ExerciseType.HIGH_KNEES, onStart)
-        WorkoutCard("Jumping Jacks", "Full body rhythm & aerobic endurance", ExerciseType.JUMPING_JACKS, onStart)
-    }
-}
-
-@Composable
-private fun WorkoutCard(title: String, desc: String, type: ExerciseType, onStart: (ExerciseType) -> Unit) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { onStart(type) }) {
-        Column(Modifier.padding(24.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(desc, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
-private fun CardioWorkoutCard(
-    title: String,
-    desc: String,
-    icon: ImageVector,
-    accentColor: Color,
-    onClick: () -> Unit
-) {
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() }
-    ) {
-        Row(
-            modifier = Modifier
-                .padding(20.dp)
-                .fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Surface(
-                color = accentColor.copy(alpha = 0.15f),
-                shape = CircleShape,
-                modifier = Modifier.size(50.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(28.dp))
-                }
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(2.dp))
-                Text(desc, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Icon(Icons.Default.ArrowForward, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
 private fun SettingsScreen(
+    initialSection: SettingsSection?,
     showLandmarks: Boolean, 
     themeMode: Int,
     useMaterialYou: Boolean,
     isHealthConnectAvailable: Boolean,
-    isHealthConnectConnected: Boolean,
+    healthAccess: HealthConnectAccess,
     hardAlarmManager: HardAlarmManager,
     alarmConfig: AlarmConfig,
     streakPrefs: StreakPreferences,
     streakInfo: StreakInfo,
     repo: SessionRepository,
+    onOpenCommunity: () -> Unit,
     onConnectHealthConnect: () -> Unit,
     onSyncToHealthConnect: (onShowDialog: (String, String) -> Unit) -> Unit,
     onSyncFromHealthConnect: (onShowDialog: (String, String) -> Unit) -> Unit,
@@ -985,6 +846,12 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var dialogTitle by remember { mutableStateOf<String?>(null) }
     var dialogMessage by remember { mutableStateOf<String?>(null) }
+    var selectedSection by rememberSaveable { mutableStateOf(initialSection) }
+    val sectionScroll = rememberScrollState()
+    LaunchedEffect(initialSection) { if (initialSection != null) selectedSection = initialSection }
+    LaunchedEffect(selectedSection) { sectionScroll.scrollTo(0) }
+    BackHandler(enabled = selectedSection != null) { selectedSection = null }
+    var runningHealthSync by remember { mutableStateOf(false) }
     var showXpRatesDialog by remember { mutableStateOf(false) }
 
     // Alarm States
@@ -1000,7 +867,35 @@ private fun SettingsScreen(
     var isSyncingNotion by remember { mutableStateOf(false) }
     var syncProgressText by remember { mutableStateOf("") }
     var isRetrievingNotion by remember { mutableStateOf(false) }
+    var confirmNotionRestore by remember { mutableStateOf(false) }
     var retrieveProgressText by remember { mutableStateOf("") }
+
+    if (confirmNotionRestore) {
+        AlertDialog(
+            onDismissRequest = { confirmNotionRestore = false },
+            title = { Text("Restore workouts from Notion?") },
+            text = { Text("Restoring replaces workout history on this device. Export a JSON backup first to keep any local workouts.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmNotionRestore = false
+                    isRetrievingNotion = true
+                    retrieveProgressText = "Fetching pages..."
+                    onRetrieveNotion(
+                        { count -> retrieveProgressText = "Fetched $count sessions..." },
+                        { title, message ->
+                            isRetrievingNotion = false
+                            retrieveProgressText = ""
+                            dialogTitle = title
+                            dialogMessage = message
+                        }
+                    )
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmNotionRestore = false }) { Text("Cancel") }
+            }
+        )
+    }
 
     if (editAlarmTargetKey != null) {
         val currentTargetVal = alarmConfig.targets[editAlarmTargetKey!!] ?: 15
@@ -1144,663 +1039,705 @@ private fun SettingsScreen(
         uri?.let { onImportJson(it) }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(top = 48.dp, bottom = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(24.dp)) {
-        Text("Settings", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        
-        // Pose Detection
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Pose Detection", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Show Landmarks", style = MaterialTheme.typography.bodyLarge)
-                        Text("Overlay skeleton on camera feed. Disable for cleaner view.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(top = 48.dp, bottom = 24.dp).verticalScroll(sectionScroll), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        val selected = selectedSection
+        Text(selected?.title ?: "Settings", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        if (selected == null) {
+            SettingsSection.entries.forEach { entry ->
+                ElevatedCard(Modifier.fillMaxWidth().clickable { selectedSection = entry }) {
+                    ListItem(
+                        headlineContent = { Text(entry.title, fontWeight = FontWeight.SemiBold) },
+                        supportingContent = { Text(entry.summary) },
+                        trailingContent = { Icon(Icons.Default.ChevronRight, null) }
+                    )
+                }
+            }
+        } else {
+            TextButton(onClick = { selectedSection = null }) { Text("All settings") }
+        }
+        if (selected == SettingsSection.COMMUNITY) {
+            OutlinedButton(onClick = onOpenCommunity, modifier = Modifier.fillMaxWidth()) {
+                Text("Public profile and competitions")
+            }
+        }
+
+        if (selected == SettingsSection.WORKOUTS) {
+            // Manual Entry
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Manual Entry", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = onOpenManualEntry, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Add, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Add Manual Workout Entry")
                     }
-                    Switch(checked = showLandmarks, onCheckedChange = onToggleLandmarks)
+                }
+            }
+
+            // Pose Detection
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Pose Detection", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Show Landmarks", style = MaterialTheme.typography.bodyLarge)
+                            Text("Overlay skeleton on camera feed. Disable for cleaner view.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = showLandmarks, onCheckedChange = onToggleLandmarks)
+                    }
+                }
+            }
+
+            // Google Maps Platform Integration
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Place, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Google Maps Platform", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        "Set your Google Maps Platform API key to enable live GPS route tracking and map rendering during Walking and Running workouts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val hasKey = mapsApiKey.isNotBlank()
+                    var isEditingMapsKey by remember(hasKey) { mutableStateOf(!hasKey) }
+
+                    if (isEditingMapsKey) {
+                        var tempMapsKey by remember(mapsApiKey) { mutableStateOf(mapsApiKey) }
+
+                        OutlinedTextField(
+                            value = tempMapsKey,
+                            onValueChange = { tempMapsKey = it },
+                            label = { Text("Maps API Key") },
+                            placeholder = { Text("Enter Google Maps API key") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = {
+                                onSaveMapsApiKey(tempMapsKey.trim())
+                                isEditingMapsKey = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save Maps API Key")
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = "••••••••••••••••••••••••••••••••",
+                            onValueChange = { },
+                            label = { Text("Maps API Key (Configured ✓)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = false
+                        )
+
+                        Button(
+                            onClick = { isEditingMapsKey = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Edit Maps API Key")
+                        }
+                    }
                 }
             }
         }
 
-        // Hard Workout Alarm Card
-        Card(
-            Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = if (alarmConfig.isRinging) Color(0xFF3E1F1F) else MaterialTheme.colorScheme.surface
-            ),
-            border = if (alarmConfig.isRinging) androidx.compose.foundation.BorderStroke(2.dp, Color(0xFFEF5350)) else null
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Hard Workout Alarm 🚨", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            if (alarmConfig.isRinging) {
-                                Surface(
-                                    color = Color.Red,
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text("RINGING", modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
+        if (selected == SettingsSection.GOALS) {
+            // Daily Goals Card
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Daily Goals", style = MaterialTheme.typography.titleMedium)
+
+                    var customEnabled by remember(useCustomGoals) { mutableStateOf(useCustomGoals) }
+                    var pushText by remember(customPushGoal) { mutableStateOf(customPushGoal.toString()) }
+                    var squatText by remember(customSquatGoal) { mutableStateOf(customSquatGoal.toString()) }
+                    var bicepText by remember(customBicepGoal) { mutableStateOf(customBicepGoal.toString()) }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Custom Daily Goals", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                if (customEnabled) "Manual target values per day." else "Goals scale automatically with your level.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Text(
-                            "Locks max volume and forces auto-tracked workouts to turn off.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Switch(checked = customEnabled, onCheckedChange = { customEnabled = it })
                     }
-                    Switch(
-                        checked = alarmConfig.isEnabled,
-                        onCheckedChange = { hardAlarmManager.setAlarmEnabled(it) }
-                    )
+
+                    if (customEnabled) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = pushText,
+                                onValueChange = { pushText = it },
+                                label = { Text("Pushups") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = squatText,
+                                onValueChange = { squatText = it },
+                                label = { Text("Squats") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = bicepText,
+                                onValueChange = { bicepText = it },
+                                label = { Text("Curls") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val push = pushText.toIntOrNull() ?: 10
+                            val squat = squatText.toIntOrNull() ?: 10
+                            val bicep = bicepText.toIntOrNull() ?: 60
+                            onSaveDailyGoals(customEnabled, push, squat, bicep)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save Daily Goals")
+                    }
                 }
+            }
 
-                // Alarm Time Selector
-                val timeStr = String.format(Locale.US, "%02d:%02d", alarmConfig.hour, alarmConfig.minute)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text("Alarm Time", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                        Text(timeStr, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(onClick = { showAlarmTimeDialog = true }) {
-                        Icon(Icons.Default.Schedule, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Change Time")
-                    }
-                }
-
-                Divider()
-
-                // Target Workouts Section
-                Text("Required Auto-Tracking Targets:", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                
-                val availableWorkouts = listOf(
-                    Triple("pushups", "Pushups", 15),
-                    Triple("squats", "Squats", 20),
-                    Triple("plank", "Plank (Secs)", 45),
-                    Triple("crunches", "Crunches", 20),
-                    Triple("tricep_dips", "Tricep Dips", 15),
-                    Triple("jumping_jacks", "Jumping Jacks", 30),
-                    Triple("high_knees", "High Knees", 30),
-                    Triple("lateral_raises", "Lateral Raises", 15),
-                    Triple("glute_bridges", "Glute Bridges", 20),
-                    Triple("lunges", "Lunges", 20),
-                    Triple("shoulder_press", "Shoulder Press", 15),
-                    Triple("pullups", "Pullups", 8),
-                    Triple("leg_raises", "Leg Raises", 20),
-                    Triple("burpees", "Burpees", 10),
-                    Triple("mountain_climbers", "Mountain Climbers", 25),
-                    Triple("russian_twists", "Russian Twists", 20),
-                    Triple("calf_raises", "Calf Raises", 25)
-                )
-
-                availableWorkouts.forEach { (key, label, defaultCount) ->
-                    val currentTarget = alarmConfig.targets[key] ?: defaultCount
-                    val isChecked = alarmConfig.targets.containsKey(key)
+            // Hard Workout Alarm Card
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (alarmConfig.isRinging) Color(0xFF3E1F1F) else MaterialTheme.colorScheme.surface
+                ),
+                border = if (alarmConfig.isRinging) androidx.compose.foundation.BorderStroke(2.dp, Color(0xFFEF5350)) else null
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Checkbox(
-                                checked = isChecked,
-                                onCheckedChange = { checked ->
-                                    val newTargets = alarmConfig.targets.toMutableMap()
-                                    if (checked) newTargets[key] = currentTarget
-                                    else newTargets.remove(key)
-                                    hardAlarmManager.updateTargets(newTargets)
-                                }
-                            )
-                            Text(label, style = MaterialTheme.typography.bodyMedium)
-                        }
-                        if (isChecked) {
-                            TextButton(onClick = {
-                                editAlarmTargetKey = key
-                                editAlarmTargetLabel = label
-                            }) {
-                                Text("$currentTarget target ✏️", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                }
-
-                // Verify Button
-                Button(
-                    onClick = {
-                        isVerifyingAlarm = true
-                        scope.launch(Dispatchers.IO) {
-                            val result = hardAlarmManager.verifyWorkouts(repo)
-                            withContext(Dispatchers.Main) {
-                                isVerifyingAlarm = false
-                                if (result.isCompleted) {
-                                    val intent = Intent(context, HardAlarmService::class.java).apply {
-                                        action = HardAlarmService.ACTION_STOP_ALARM
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Hard Workout Alarm 🚨", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                if (alarmConfig.isRinging) {
+                                    Surface(
+                                        color = Color.Red,
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text("RINGING", modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                     }
-                                    context.startService(intent)
-                                    dialogTitle = "🎉 Workout Verified!"
-                                    dialogMessage = "Awesome job! You successfully completed all required auto-tracked workouts. The alarm has been turned off."
-                                } else {
-                                    dialogTitle = "⚠️ Workout Incomplete"
-                                    val details = result.remainingTargets.entries.joinToString("\n") {
-                                        "• ${Utils.capitalize(it.key.replace("_", " "))}: ${it.value} remaining"
-                                    }
-                                    dialogMessage = "You haven't finished all required auto-tracked workouts after the alarm rang:\n\n$details\n\nGo to the Workouts tab, turn on the camera tracker, and complete them to stop the alarm!"
                                 }
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (alarmConfig.isRinging) Color(0xFFEF5350) else MaterialTheme.colorScheme.primary
-                    )
-                ) {
-                    Icon(Icons.Default.CheckCircle, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (alarmConfig.isRinging) "Verify Workouts & Stop Alarm" else "Test Workout Verification")
-                }
-            }
-        }
-
-        // Streak & Freeze Management Card
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Streak & Freeze Protection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(
-                    "Streaks never reset on goal changes. Earn 1 freeze token every 15 streak days.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text("Current Streak", style = MaterialTheme.typography.bodySmall)
-                        Text("🔥 ${streakInfo.streak} Days", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        if (streakInfo.isManual) {
-                            Text("(Manual Override Active)", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFFB300))
-                        }
-                    }
-                    Button(onClick = { showManualStreakDialog = true }) {
-                        Icon(Icons.Default.Edit, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Set Streak")
-                    }
-                }
-
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text("Freeze Balance", style = MaterialTheme.typography.bodySmall)
-                        Text("🛡️ ${streakInfo.availableFreezes} Available", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color(0xFF42A5F5))
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val yesterday = LocalDate.now().minusDays(1)
-                            val dialog = android.app.DatePickerDialog(
-                                context,
-                                { _, year, month, dayOfMonth ->
-                                    val picked = LocalDate.of(year, month + 1, dayOfMonth).toString()
-                                    val used = streakPrefs.useStreakFreeze(picked, streakInfo.streak)
-                                    if (used) {
-                                        onStreakUpdated()
-                                        Toast.makeText(context, "Applied streak freeze for $picked! 🛡️", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        Toast.makeText(context, "Date $picked is already protected or invalid!", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                yesterday.year,
-                                yesterday.monthValue - 1,
-                                yesterday.dayOfMonth
+                            Text(
+                                "Locks max volume and forces auto-tracked workouts to turn off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            dialog.datePicker.maxDate = System.currentTimeMillis()
-                            dialog.setTitle("Select Date to Protect with Freeze")
-                            dialog.show()
-                        },
-                        enabled = streakInfo.availableFreezes > 0
+                        }
+                        Switch(
+                            checked = alarmConfig.isEnabled,
+                            onCheckedChange = { hardAlarmManager.setAlarmEnabled(it) }
+                        )
+                    }
+
+                    // Alarm Time Selector
+                    val timeStr = String.format(Locale.US, "%02d:%02d", alarmConfig.hour, alarmConfig.minute)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Use Freeze (Pick Date)")
+                        Column {
+                            Text("Alarm Time", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text(timeStr, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(onClick = { showAlarmTimeDialog = true }) {
+                            Icon(Icons.Default.Schedule, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Change Time")
+                        }
                     }
-                }
-            }
-        }
-        
-        // Appearance
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Appearance", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Text("Theme Mode", style = MaterialTheme.typography.bodyLarge)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = themeMode == 0, onClick = { onThemeModeChange(0) })
-                        Text("System")
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = themeMode == 1, onClick = { onThemeModeChange(1) })
-                        Text("Light")
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = themeMode == 2, onClick = { onThemeModeChange(2) })
-                        Text("Dark")
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Material You", style = MaterialTheme.typography.bodyLarge)
-                        Text("Use system dynamic colors", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(checked = useMaterialYou, onCheckedChange = onUseMaterialYouChange)
-                }
-            }
-        }
 
-        // Daily Goals Card
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Daily Goals", style = MaterialTheme.typography.titleMedium)
-                
-                var customEnabled by remember(useCustomGoals) { mutableStateOf(useCustomGoals) }
-                var pushText by remember(customPushGoal) { mutableStateOf(customPushGoal.toString()) }
-                var squatText by remember(customSquatGoal) { mutableStateOf(customSquatGoal.toString()) }
-                var bicepText by remember(customBicepGoal) { mutableStateOf(customBicepGoal.toString()) }
+                    Divider()
 
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Custom Daily Goals", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            if (customEnabled) "Manual target values per day." else "Goals scale automatically with your level.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // Target Workouts Section
+                    Text("Required Auto-Tracking Targets:", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+
+                    val availableWorkouts = listOf(
+                        Triple("pushups", "Pushups", 15),
+                        Triple("squats", "Squats", 20),
+                        Triple("plank", "Plank (Secs)", 45),
+                        Triple("crunches", "Crunches", 20),
+                        Triple("tricep_dips", "Tricep Dips", 15),
+                        Triple("jumping_jacks", "Jumping Jacks", 30),
+                        Triple("high_knees", "High Knees", 30),
+                        Triple("lateral_raises", "Lateral Raises", 15),
+                        Triple("glute_bridges", "Glute Bridges", 20),
+                        Triple("lunges", "Lunges", 20),
+                        Triple("shoulder_press", "Shoulder Press", 15),
+                        Triple("pullups", "Pullups", 8),
+                        Triple("leg_raises", "Leg Raises", 20),
+                        Triple("burpees", "Burpees", 10),
+                        Triple("mountain_climbers", "Mountain Climbers", 25),
+                        Triple("russian_twists", "Russian Twists", 20),
+                        Triple("calf_raises", "Calf Raises", 25)
+                    ) + AdditionalExercise.entries.map { exercise ->
+                        val label = if (exercise.timed) "${exercise.label} (seconds)" else exercise.label
+                        Triple(exercise.type.name.lowercase(), label, exercise.alarmTarget)
                     }
-                    Switch(checked = customEnabled, onCheckedChange = { customEnabled = it })
-                }
 
-                if (customEnabled) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = pushText,
-                            onValueChange = { pushText = it },
-                            label = { Text("Pushups") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = squatText,
-                            onValueChange = { squatText = it },
-                            label = { Text("Squats") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = bicepText,
-                            onValueChange = { bicepText = it },
-                            label = { Text("Curls") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
+                    availableWorkouts.forEach { (key, label, defaultCount) ->
+                        val currentTarget = alarmConfig.targets[key] ?: defaultCount
+                        val isChecked = alarmConfig.targets.containsKey(key)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        val newTargets = alarmConfig.targets.toMutableMap()
+                                        if (checked) newTargets[key] = currentTarget
+                                        else newTargets.remove(key)
+                                        hardAlarmManager.updateTargets(newTargets)
+                                    }
+                                )
+                                Text(label, style = MaterialTheme.typography.bodyMedium)
+                            }
+                            if (isChecked) {
+                                TextButton(onClick = {
+                                    editAlarmTargetKey = key
+                                    editAlarmTargetLabel = label
+                                }) {
+                                    Text("$currentTarget target ✏️", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
                     }
-                }
 
-                Button(
-                    onClick = {
-                        val push = pushText.toIntOrNull() ?: 10
-                        val squat = squatText.toIntOrNull() ?: 10
-                        val bicep = bicepText.toIntOrNull() ?: 60
-                        onSaveDailyGoals(customEnabled, push, squat, bicep)
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Save Daily Goals")
-                }
-            }
-        }
-
-        // XP Rates & Grind Card
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("XP Progression & Grind", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "Customize XP earned per repetition or minute of workout.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Pushups / Squats", style = MaterialTheme.typography.bodyMedium)
-                    Text("${String.format(Locale.US, "%.2f", xpRates.pushup)} XP / rep", fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Bicep Curls", style = MaterialTheme.typography.bodyMedium)
-                    Text("${String.format(Locale.US, "%.3f", xpRates.bicepCurl)} XP / rep", fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Pullups", style = MaterialTheme.typography.bodyMedium)
-                    Text("${String.format(Locale.US, "%.2f", xpRates.pullup)} XP / rep", fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Manual Duration", style = MaterialTheme.typography.bodyMedium)
-                    Text("${String.format(Locale.US, "%.2f", xpRates.manualDurationPerMin)} XP / min", fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("XP Multiplier", style = MaterialTheme.typography.bodyMedium)
-                    Text("${String.format(Locale.US, "%.1f", xpRates.multiplier)}x", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                }
-
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Verify Button
                     Button(
-                        onClick = { showXpRatesDialog = true },
-                        modifier = Modifier.weight(1f)
+                        onClick = {
+                            isVerifyingAlarm = true
+                            scope.launch(Dispatchers.IO) {
+                                val result = hardAlarmManager.verifyWorkouts(repo)
+                                withContext(Dispatchers.Main) {
+                                    isVerifyingAlarm = false
+                                    if (result.isCompleted) {
+                                        val intent = Intent(context, HardAlarmService::class.java).apply {
+                                            action = HardAlarmService.ACTION_STOP_ALARM
+                                        }
+                                        context.startService(intent)
+                                        dialogTitle = "🎉 Workout Verified!"
+                                        dialogMessage = "Awesome job! You successfully completed all required auto-tracked workouts. The alarm has been turned off."
+                                    } else {
+                                        dialogTitle = "⚠️ Workout Incomplete"
+                                        val details = result.remainingTargets.entries.joinToString("\n") {
+                                            "• ${Utils.capitalize(it.key.replace("_", " "))}: ${it.value} remaining"
+                                        }
+                                        dialogMessage = "You haven't finished all required auto-tracked workouts after the alarm rang:\n\n$details\n\nGo to the Workouts tab, turn on the camera tracker, and complete them to stop the alarm!"
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (alarmConfig.isRinging) Color(0xFFEF5350) else MaterialTheme.colorScheme.primary
+                        )
                     ) {
-                        Icon(Icons.Default.Edit, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Edit Rates")
+                        Icon(Icons.Default.CheckCircle, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (alarmConfig.isRinging) "Verify Workouts & Stop Alarm" else "Test Workout Verification")
                     }
-                    OutlinedButton(
-                        onClick = onResetXpRates,
-                        modifier = Modifier.weight(1f)
+                }
+            }
+
+            // Streak & Freeze Management Card
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("Streak & Freeze Protection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Streaks never reset on goal changes. Earn 1 freeze token every 15 streak days.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Reset Defaults")
+                        Column {
+                            Text("Current Streak", style = MaterialTheme.typography.bodySmall)
+                            Text("🔥 ${streakInfo.streak} Days", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                            if (streakInfo.isManual) {
+                                Text("(Manual Override Active)", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFFB300))
+                            }
+                        }
+                        Button(onClick = { showManualStreakDialog = true }) {
+                            Icon(Icons.Default.Edit, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Set Streak")
+                        }
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Freeze Balance", style = MaterialTheme.typography.bodySmall)
+                            Text("🛡️ ${streakInfo.availableFreezes} Available", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color(0xFF42A5F5))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val yesterday = LocalDate.now().minusDays(1)
+                                val dialog = android.app.DatePickerDialog(
+                                    context,
+                                    { _, year, month, dayOfMonth ->
+                                        val picked = LocalDate.of(year, month + 1, dayOfMonth).toString()
+                                        val used = streakPrefs.useStreakFreeze(picked, streakInfo.streak)
+                                        if (used) {
+                                            onStreakUpdated()
+                                            Toast.makeText(context, "Applied streak freeze for $picked! 🛡️", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Date $picked is already protected or invalid!", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    yesterday.year,
+                                    yesterday.monthValue - 1,
+                                    yesterday.dayOfMonth
+                                )
+                                dialog.datePicker.maxDate = System.currentTimeMillis()
+                                dialog.setTitle("Select Date to Protect with Freeze")
+                                dialog.show()
+                            },
+                            enabled = streakInfo.availableFreezes > 0
+                        ) {
+                            Text("Use Freeze (Pick Date)")
+                        }
+                    }
+                }
+            }
+
+            // XP Rates & Grind Card
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("XP Progression & Grind", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Customize XP earned per repetition or minute of workout.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Pushups / Squats", style = MaterialTheme.typography.bodyMedium)
+                        Text("${String.format(Locale.US, "%.2f", xpRates.pushup)} XP / rep", fontWeight = FontWeight.Bold)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Bicep Curls", style = MaterialTheme.typography.bodyMedium)
+                        Text("${String.format(Locale.US, "%.3f", xpRates.bicepCurl)} XP / rep", fontWeight = FontWeight.Bold)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Pullups", style = MaterialTheme.typography.bodyMedium)
+                        Text("${String.format(Locale.US, "%.2f", xpRates.pullup)} XP / rep", fontWeight = FontWeight.Bold)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Manual Duration", style = MaterialTheme.typography.bodyMedium)
+                        Text("${String.format(Locale.US, "%.2f", xpRates.manualDurationPerMin)} XP / min", fontWeight = FontWeight.Bold)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("XP Multiplier", style = MaterialTheme.typography.bodyMedium)
+                        Text("${String.format(Locale.US, "%.1f", xpRates.multiplier)}x", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showXpRatesDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Edit Rates")
+                        }
+                        OutlinedButton(
+                            onClick = onResetXpRates,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Reset Defaults")
+                        }
                     }
                 }
             }
         }
-        
-        // Health Connect
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Health Connect Integration", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(16.dp))
-                if (!isHealthConnectAvailable) {
-                    Text("Health Connect is not available on this device.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                } else if (isHealthConnectConnected) {
-                    Text("Connected to Health Connect ✓", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+
+        if (selected == SettingsSection.HEALTH) {
+            // Health Connect
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Health Connect", style = MaterialTheme.typography.titleMedium)
+                    if (!isHealthConnectAvailable) {
+                        Text("Health Connect is unavailable. On supported devices, install or update it to use sync.")
+                        TextButton(onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
+                                "https://play.google.com/store/apps/details?id=com.google.android.apps.healthdata"
+                            ))
+                            runCatching { context.startActivity(intent) }
+                        }) { Text("Open Health Connect listing") }
+                    } else {
+                        Text(if (healthAccess.connected) "Connected with selected permissions" else "Choose what RepMind can access")
+                        Text("Steps · ${if (healthAccess.readsSteps) "Allowed" else "Off"}")
+                        Text("Import workouts · ${if (healthAccess.readsWorkouts) "Allowed" else "Off"}")
+                        Text("Export workouts · ${if (healthAccess.writesWorkouts) "Allowed" else "Off"}")
+                        Text("Distance and calories sync when their individual permissions are allowed.",
+                            style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = onConnectHealthConnect, enabled = !runningHealthSync, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (healthAccess.connected) "Choose permissions" else "Connect Health Connect")
+                        }
+                        if (healthAccess.connected) {
+                            TextButton(onClick = {
+                                val intent = Intent(androidx.health.connect.client.HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS)
+                                runCatching { context.startActivity(intent) }.onFailure {
+                                    Toast.makeText(context, "Open Health Connect from Android Settings", Toast.LENGTH_SHORT).show()
+                                }
+                            }) { Text("Open Health Connect settings") }
+                        }
+                        if (healthAccess.readsWorkouts) {
+                            Button(onClick = {
+                                runningHealthSync = true
+                                onSyncFromHealthConnect { title, message ->
+                                    runningHealthSync = false
+                                    dialogTitle = title
+                                    dialogMessage = message
+                                }
+                            }, enabled = !runningHealthSync, modifier = Modifier.fillMaxWidth()) { Text("Import recent workouts") }
+                        }
+                        if (healthAccess.writesWorkouts) {
+                            Button(onClick = {
+                                runningHealthSync = true
+                                onSyncToHealthConnect { title, message ->
+                                    runningHealthSync = false
+                                    dialogTitle = title
+                                    dialogMessage = message
+                                }
+                            }, enabled = !runningHealthSync, modifier = Modifier.fillMaxWidth()) { Text("Export pending workouts") }
+                        }
+                        if (runningHealthSync) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+
+        if (selected == SettingsSection.BACKUPS) {
+            // Data Management
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Data Management", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { onSyncToHealthConnect { title, msg -> dialogTitle = title; dialogMessage = msg } }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.ArrowUpward, null)
+                    Button(onClick = { exportLauncher.launch("RepMind_Backup.json") }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Share, null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Export to Health Connect")
+                        Text("Export Data (JSON)")
                     }
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { onSyncFromHealthConnect { title, msg -> dialogTitle = title; dialogMessage = msg } }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.ArrowDownward, null)
+                    OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Refresh, null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Import from Health Connect")
-                    }
-                } else {
-                    Text("Connect to Google Health Connect to sync your workouts and track daily steps.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = onConnectHealthConnect, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.Favorite, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Connect Health Connect")
+                        Text("Import Data (JSON)")
                     }
                 }
             }
-        }
-        
-        // Notion Integration
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Notion Integration (Optional)", style = MaterialTheme.typography.titleMedium)
-                
-                val hasKeys = notionApiKey.isNotBlank() && notionDbId.isNotBlank()
-                var isEditingKeys by remember { mutableStateOf(!hasKeys) }
 
-                if (isEditingKeys) {
-                    var tempKey by remember { mutableStateOf(notionApiKey) }
-                    var tempDb by remember { mutableStateOf(notionDbId) }
-                    
-                    OutlinedTextField(
-                        value = tempKey, 
-                        onValueChange = { tempKey = it }, 
-                        label = { Text("Integration Token") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    
-                    OutlinedTextField(
-                        value = tempDb, 
-                        onValueChange = { tempDb = it }, 
-                        label = { Text("Database ID") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+            // Notion Integration
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Notion Integration (Optional)", style = MaterialTheme.typography.titleMedium)
 
-                    Button(onClick = { 
-                        onSaveNotionKeys(tempKey, tempDb) 
-                        isEditingKeys = false
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Save Keys")
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = "••••••••••••••••••••••••••••••", 
-                        onValueChange = { }, 
-                        label = { Text("Integration Token") },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = false
-                    )
-                    
-                    OutlinedTextField(
-                        value = "••••••••••••••••••••••••••••••", 
-                        onValueChange = { }, 
-                        label = { Text("Database ID") },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = false
-                    )
+                    val hasKeys = notionApiKey.isNotBlank() && notionDbId.isNotBlank()
+                    var isEditingKeys by remember { mutableStateOf(!hasKeys) }
 
-                    Button(onClick = { isEditingKeys = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Edit Keys")
-                    }
-                }
-                
-                // Notion Sync status / indicator
-                if (isSyncingNotion) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text(
-                            text = syncProgressText.ifBlank { "Syncing with Notion..." },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
+                    if (isEditingKeys) {
+                        var tempKey by remember { mutableStateOf(notionApiKey) }
+                        var tempDb by remember { mutableStateOf(notionDbId) }
+
+                        OutlinedTextField(
+                            value = tempKey,
+                            onValueChange = { tempKey = it },
+                            label = { Text("Integration Token") },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                }
 
-                if (isRetrievingNotion) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text(
-                            text = retrieveProgressText.ifBlank { "Retrieving from Notion..." },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
+                        OutlinedTextField(
+                            value = tempDb,
+                            onValueChange = { tempDb = it },
+                            label = { Text("Database ID") },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { 
-                            isSyncingNotion = true
-                            syncProgressText = "Preparing sync..."
-                            onSyncNotion(
-                                { current, total ->
-                                    syncProgressText = "Syncing workout $current of $total..."
-                                },
-                                { title, msg ->
-                                    isSyncingNotion = false
-                                    syncProgressText = ""
-                                    dialogTitle = title
-                                    dialogMessage = msg
-                                }
-                            )
-                        }, 
-                        enabled = !isSyncingNotion && !isRetrievingNotion,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (isSyncingNotion) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Syncing...")
-                        } else {
-                            Text("Sync to Notion")
+                        Button(onClick = {
+                            onSaveNotionKeys(tempKey, tempDb)
+                            isEditingKeys = false
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Save Keys")
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = "••••••••••••••••••••••••••••••",
+                            onValueChange = { },
+                            label = { Text("Integration Token") },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = false
+                        )
+
+                        OutlinedTextField(
+                            value = "••••••••••••••••••••••••••••••",
+                            onValueChange = { },
+                            label = { Text("Database ID") },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = false
+                        )
+
+                        Button(onClick = { isEditingKeys = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Edit Keys")
                         }
                     }
-                    Button(
-                        onClick = { 
-                            isRetrievingNotion = true
-                            retrieveProgressText = "Fetching pages..."
-                            onRetrieveNotion(
-                                { count ->
-                                    retrieveProgressText = "Fetched $count sessions..."
-                                },
-                                { title, msg ->
-                                    isRetrievingNotion = false
-                                    retrieveProgressText = ""
-                                    dialogTitle = title
-                                    dialogMessage = msg
-                                }
+
+                    // Notion Sync status / indicator
+                    if (isSyncingNotion) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = syncProgressText.ifBlank { "Syncing with Notion..." },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
                             )
-                        }, 
-                        enabled = !isSyncingNotion && !isRetrievingNotion,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (isRetrievingNotion) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Retrieving...")
-                        } else {
-                            Text("Retrieve")
+                        }
+                    }
+
+                    if (isRetrievingNotion) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = retrieveProgressText.ifBlank { "Retrieving from Notion..." },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                isSyncingNotion = true
+                                syncProgressText = "Preparing sync..."
+                                onSyncNotion(
+                                    { current, total ->
+                                        syncProgressText = "Syncing workout $current of $total..."
+                                    },
+                                    { title, msg ->
+                                        isSyncingNotion = false
+                                        syncProgressText = ""
+                                        dialogTitle = title
+                                        dialogMessage = msg
+                                    }
+                                )
+                            },
+                            enabled = !isSyncingNotion && !isRetrievingNotion,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isSyncingNotion) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Syncing...")
+                            } else {
+                                Text("Sync to Notion")
+                            }
+                        }
+                        Button(
+                            onClick = { confirmNotionRestore = true },
+                            enabled = !isSyncingNotion && !isRetrievingNotion,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isRetrievingNotion) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Retrieving...")
+                            } else {
+                                Text("Restore from Notion")
+                            }
                         }
                     }
                 }
             }
         }
-        
-        // Google Maps Platform Integration
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Place, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Text("Google Maps Platform", style = MaterialTheme.typography.titleMedium)
-                }
-                Text(
-                    "Set your Google Maps Platform API key to enable live GPS route tracking and map rendering during Walking and Running workouts.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
 
-                val hasKey = mapsApiKey.isNotBlank()
-                var isEditingMapsKey by remember(hasKey) { mutableStateOf(!hasKey) }
-
-                if (isEditingMapsKey) {
-                    var tempMapsKey by remember(mapsApiKey) { mutableStateOf(mapsApiKey) }
-
-                    OutlinedTextField(
-                        value = tempMapsKey,
-                        onValueChange = { tempMapsKey = it },
-                        label = { Text("Maps API Key") },
-                        placeholder = { Text("Enter Google Maps API key") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Button(
-                        onClick = {
-                            onSaveMapsApiKey(tempMapsKey.trim())
-                            isEditingMapsKey = false
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Save Maps API Key")
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = "••••••••••••••••••••••••••••••••",
-                        onValueChange = { },
-                        label = { Text("Maps API Key (Configured ✓)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = false
-                    )
-
-                    Button(
-                        onClick = { isEditingMapsKey = true },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Edit Maps API Key")
+        if (selected == SettingsSection.COMMUNITY) {
+            // Profile Sharing
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Profile Sharing", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = { onShareProfile() }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Share, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Share Profile Stats")
                     }
                 }
             }
         }
 
-        // Data Management
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Data Management", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = { exportLauncher.launch("RepMind_Backup.json") }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Share, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Export Data (JSON)")
-                }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Refresh, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Import Data (JSON)")
-                }
-            }
-        }
-        
-        // Manual Entry
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Manual Entry", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = onOpenManualEntry, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Add, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Add Manual Workout Entry")
-                }
-            }
-        }
-        
-        // Profile Sharing
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Profile Sharing", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = { onShareProfile() }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Share, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Share Profile Stats")
+        if (selected == SettingsSection.APPEARANCE) {
+            // Appearance
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Appearance", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Theme Mode", style = MaterialTheme.typography.bodyLarge)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = themeMode == 0, onClick = { onThemeModeChange(0) })
+                            Text("System")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = themeMode == 1, onClick = { onThemeModeChange(1) })
+                            Text("Light")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = themeMode == 2, onClick = { onThemeModeChange(2) })
+                            Text("Dark")
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Material You", style = MaterialTheme.typography.bodyLarge)
+                            Text("Use system dynamic colors", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = useMaterialYou, onCheckedChange = onUseMaterialYouChange)
+                    }
                 }
             }
         }
-        
+
         Spacer(Modifier.height(32.dp))
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             Text("Track Mate V4", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2406,26 +2343,31 @@ fun XpStatCard(label: String, xp: Float, modifier: Modifier = Modifier) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ManualEntryDialog(
+    initialExercise: String? = null,
     manualWorkoutPrefs: ManualWorkoutPreferences,
     xpRates: XpRates,
     onDismiss: () -> Unit,
-    onSave: (exercise: String, reps: Int, durationMins: Int, isCustom: Boolean, isDurationBased: Boolean, dateMs: Long?) -> Unit
+    onSave: (exercise: String, reps: Int, durationSeconds: Int, isCustom: Boolean, isDurationBased: Boolean, selectedDate: LocalDate?, details: WorkoutDetailsDraft) -> Unit
 ) {
     val isDark = androidx.compose.foundation.isSystemInDarkTheme() || MaterialTheme.colorScheme.background.red < 0.5f
     val textColor = if (isDark) Color.White else Color.Black
     
     val workoutTypes by manualWorkoutPrefs.workoutTypes.collectAsState()
 
-    var selectedType by remember { mutableStateOf(workoutTypes.firstOrNull()?.name ?: "Pushups") }
+    var selectedType by remember { mutableStateOf(initialExercise ?: workoutTypes.firstOrNull()?.name ?: "Pushups") }
     var customName by remember { mutableStateOf("") }
     var isDurationBased by remember { mutableStateOf(false) }
     var repsInput by remember { mutableStateOf("") }
     var durationIndex by remember { mutableStateOf(4) } // index for 10 mins
     var showManageTypesDialog by remember { mutableStateOf(false) }
     
+    var holdSeconds by remember { mutableStateOf("30") }
     val durationOptions = listOf(1, 2, 3, 5, 10, 15, 20, 30, 45, 60)
 
     // Sync isDurationBased when selectedType changes
+    val details = remember { WorkoutDetailsDraft() }
+    var openedGuide by remember { mutableStateOf<WorkoutGuide?>(null) }
+
     LaunchedEffect(selectedType, workoutTypes) {
         val found = workoutTypes.find { it.name.equals(selectedType, ignoreCase = true) }
         if (found != null && selectedType != "Other") {
@@ -2493,8 +2435,12 @@ fun ManualEntryDialog(
                     }
                 }
                 
+                WorkoutGuides.forName(selectedType)?.let { guide ->
+                    TextButton(onClick = { openedGuide = guide }) { Text("How to do it") }
+                }
+
                 var showDatePicker by remember { mutableStateOf(false) }
-                var selectedDateMs by remember { mutableStateOf<Long?>(null) }
+                var selectedDate by remember { mutableStateOf<LocalDate?>(null) }
                 val datePickerState = rememberDatePickerState()
                 
                 if (showDatePicker) {
@@ -2502,7 +2448,9 @@ fun ManualEntryDialog(
                         onDismissRequest = { showDatePicker = false },
                         confirmButton = {
                             TextButton(onClick = { 
-                                selectedDateMs = datePickerState.selectedDateMillis 
+                                selectedDate = datePickerState.selectedDateMillis?.let {
+                                    Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()
+                                }
                                 showDatePicker = false 
                             }) { Text("OK") }
                         }
@@ -2511,9 +2459,7 @@ fun ManualEntryDialog(
                     }
                 }
                 
-                val dateText = selectedDateMs?.let { 
-                    Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate().toString()
-                } ?: "Today"
+                val dateText = selectedDate?.toString() ?: "Today"
                 OutlinedButton(onClick = { showDatePicker = true }, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.DateRange, null)
                     Spacer(Modifier.width(8.dp))
@@ -2521,6 +2467,8 @@ fun ManualEntryDialog(
                 }
                 
                 val isOther = selectedType == "Other"
+                val timedHold = !isOther && AdditionalExercise.forName(selectedType)?.timed == true
+                val holdDuration = holdSeconds.toIntOrNull()?.takeIf { it in 1..3600 }
                 
                 if (isOther) {
                     OutlinedTextField(
@@ -2547,7 +2495,14 @@ fun ManualEntryDialog(
                     }
                 }
 
-                if (isDurationBased) {
+                if (timedHold) {
+                    OutlinedTextField(
+                        value = holdSeconds, onValueChange = { holdSeconds = it.take(4) },
+                        label = { Text("Hold time (seconds)") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        isError = holdDuration == null, modifier = Modifier.fillMaxWidth()
+                    )
+                } else if (isDurationBased) {
                     Text("Duration (Minutes)", color = textColor, style = MaterialTheme.typography.labelMedium)
                     var durationExpanded by remember { mutableStateOf(false) }
                     Box {
@@ -2570,9 +2525,13 @@ fun ManualEntryDialog(
                     )
                 }
                 
+                WorkoutDetailsFields(details)
+
                 val currentReps = repsInput.toIntOrNull() ?: 0
                 val currentDur = durationOptions[durationIndex]
-                val estimatedXp = if (isDurationBased) {
+                val estimatedXp = if (timedHold) {
+                    LevelSystem.xpForStandardExercise(selectedType, holdDuration ?: 0, xpRates)
+                } else if (isDurationBased) {
                     LevelSystem.xpForManualDuration(currentDur, xpRates)
                 } else {
                     if (isOther) LevelSystem.xpForManualReps(currentReps, xpRates)
@@ -2604,15 +2563,21 @@ fun ManualEntryDialog(
                     Button(onClick = {
                         val finalName = if (isOther) customName.ifBlank { "Custom Workout" } else selectedType
                         val finalReps = if (isDurationBased) 0 else (repsInput.toIntOrNull() ?: 0)
-                        val finalDuration = if (isDurationBased) durationOptions[durationIndex] else 0
-                        onSave(finalName, finalReps, finalDuration, isOther, isDurationBased, selectedDateMs)
-                    }) {
+                        val finalDuration = when {
+                            timedHold -> holdDuration ?: return@Button
+                            isDurationBased -> durationOptions[durationIndex] * 60
+                            else -> 0
+                        }
+                        onSave(finalName, finalReps, finalDuration, isOther, isDurationBased, selectedDate, details)
+                    }, enabled = details.valid && (if (timedHold) holdDuration != null else isDurationBased || currentReps > 0)) {
                         Text("Save")
                     }
                 }
             }
         }
     }
+
+    openedGuide?.let { guide -> WorkoutGuideDialog(guide, onClose = { openedGuide = null }) }
 
     if (showManageTypesDialog) {
         ManageWorkoutTypesDialog(

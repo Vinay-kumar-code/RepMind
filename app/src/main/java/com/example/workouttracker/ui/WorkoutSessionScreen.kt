@@ -1,6 +1,13 @@
 package com.example.workouttracker.ui
 
-import androidx.compose.animation.AnimatedVisibility
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,31 +26,39 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.camera.core.CameraSelector
+import com.example.workouttracker.AdditionalExercise
+import com.example.workouttracker.WorkoutGuide
+import com.example.workouttracker.WorkoutGuides
 import com.example.workouttracker.SoundManager
+import com.example.workouttracker.isTimedHold
 import com.example.workouttracker.WorkoutEngine
 import com.example.workouttracker.WorkoutEngine.ExerciseType
-import com.example.workouttracker.LevelSystem
 import com.example.workouttracker.ProgressManager
 import com.example.workouttracker.XpPreferences
+import com.example.workouttracker.db.SessionEntity
 import com.example.workouttracker.db.SessionRepository
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.ZoneId
-import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun WorkoutSessionScreen(
     repo: SessionRepository,
+    pinnedWorkouts: List<String> = emptyList(),
     progressManager: ProgressManager? = null,
     xpPrefs: XpPreferences? = null,
     onBack: () -> Unit,
@@ -51,9 +66,29 @@ fun WorkoutSessionScreen(
     performanceSettings: PerformanceSettings,
     dailyState: ProgressManager.DailyState?,
     onExerciseChange: (ExerciseType) -> Unit,
-    onSessionSaved: ((Float) -> Unit)? = null
+    onSessionSaved: (() -> Unit)? = null
 ) {
     val view = LocalView.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    fun cameraGranted() = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+    var hasCameraPermission by remember { mutableStateOf(cameraGranted()) }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        hasCameraPermission = it
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) hasCameraPermission = cameraGranted()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(engine) {
+        engine.reset()
+        onDispose { engine.reset() }
+    }
     DisposableEffect(Unit) {
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
@@ -68,20 +103,81 @@ fun WorkoutSessionScreen(
     var xp by remember { mutableStateOf(0f) }
     var sessionStartMs by remember { mutableStateOf(0L) }
     var isSessionActive by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+    BackHandler(enabled = isSaving) {}
     var exercise by remember { mutableStateOf(engine.getExerciseType()) }
     var showHistory by remember { mutableStateOf(false) }
     var showExerciseSheet by remember { mutableStateOf(false) }
+    var currentGuide by remember { mutableStateOf<WorkoutGuide?>(null) }
+    var workoutDetails by remember { mutableStateOf(WorkoutDetailsDraft()) }
+    var editDetails by remember { mutableStateOf<WorkoutDetailsDraft?>(null) }
     
     // Live feedback
+    val additionalExercise = AdditionalExercise.forType(exercise)
+    val isTimedHold = exercise.isTimedHold
     var feedback by remember { mutableStateOf(engine.getLastFeedback()) }
     var lastReps by remember { mutableStateOf(0) }
     var bestSet by remember { mutableStateOf(0) }
 
     var autoMode by remember { mutableStateOf(false) }
-    var lastRepChangeTime by remember { mutableStateOf(System.currentTimeMillis()) }
+    var lastRepChangeTime by remember { mutableStateOf(0L) }
 
-    LaunchedEffect(exercise) {
-        bestSet = repo.getBestSetForExercise(exercise.name.lowercase())
+    fun resetSession() {
+        engine.reset()
+        reps = 0
+        xp = 0f
+        feedback = engine.getLastFeedback()
+        lastReps = 0
+        lastRepChangeTime = 0L
+        isSessionActive = false
+        sessionStartMs = 0L
+    }
+
+    suspend fun bestFor(type: ExerciseType): Int {
+        val key = type.name.lowercase()
+        if (type.isTimedHold) return repo.getBestHoldSeconds(key)
+        val label = AdditionalExercise.forType(type)?.label ?: return repo.getBestSetForExercise(key)
+        return maxOf(repo.getBestSetForExercise(key), repo.getBestSetForExercise(label))
+    }
+
+    fun saveSession(endMs: Long) {
+        val currentReps = engine.getReps()
+        if (isSaving || currentReps == 0) return
+        val currentExercise = exercise
+        val endedAt = Instant.now().minusMillis((SystemClock.elapsedRealtime() - endMs).coerceAtLeast(0L))
+        val session = workoutDetails.applyTo(SessionEntity(
+            timestampIso = endedAt.atZone(ZoneId.of("Asia/Kolkata")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            exercise = currentExercise.name.lowercase(),
+            reps = currentReps,
+            durationSeconds = (endMs - sessionStartMs).coerceAtLeast(0L) / 1000f,
+            totalXp = engine.getTotalXp()
+        ))
+        isSaving = true
+        scope.launch {
+            try {
+                repo.insertSession(session)
+                resetSession()
+                workoutDetails.effortInput = ""
+                onSessionSaved?.invoke()
+                bestSet = bestFor(currentExercise)
+                progressManager?.recalculateDailyProgress()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e("WorkoutSessionScreen", "Couldn't save or refresh workout", error)
+                val message = if (reps > 0) "Couldn't save workout. Try again."
+                    else "Workout saved. Couldn't refresh progress."
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                // Give a failed auto-save time before the next retry.
+                lastRepChangeTime = SystemClock.elapsedRealtime()
+            } finally {
+                isSaving = false
+            }
+        }
+    }
+
+    LaunchedEffect(exercise, showHistory) {
+        bestSet = bestFor(exercise)
     }
 
     LaunchedEffect(Unit) {
@@ -89,51 +185,41 @@ fun WorkoutSessionScreen(
             val currentReps = engine.getReps()
             xp = engine.getTotalXp()
             feedback = engine.getLastFeedback()
-            
-            // Sound Logic
+            reps = currentReps
+
             if (currentReps > lastReps) {
                 if (exercise == ExerciseType.PULLUP) {
                     if (feedback.rangeOk) soundManager.playGoodFormSound()
                     else soundManager.playBadFormSound()
-                } else {
-                    val isMilestone = (currentReps % 10 == 0)
-                    if (isMilestone) soundManager.playMilestoneSound()
+                } else if (currentReps % 10 == 0) {
+                    soundManager.playMilestoneSound()
                 }
-                lastRepChangeTime = System.currentTimeMillis()
-                
-                // Auto Start
+                lastRepChangeTime = SystemClock.elapsedRealtime()
                 if (autoMode && !isSessionActive) {
                     isSessionActive = true
-                    sessionStartMs = System.currentTimeMillis()
+                    sessionStartMs = lastRepChangeTime
                 }
-                
                 lastReps = currentReps
             }
-            
-            // Auto Save Logic (30s inactivity)
-            if (autoMode && isSessionActive && reps > 0 && (System.currentTimeMillis() - lastRepChangeTime > 30000)) {
-                saveSession(repo, reps, xp, sessionStartMs, exercise, progressManager, onSessionSaved)
-                engine.reset()
-                reps = 0; xp = 0f; lastReps = 0; isSessionActive = false; sessionStartMs = 0L
-                bestSet = repo.getBestSetForExercise(exercise.name.lowercase())
+
+            if (autoMode && editDetails == null && currentGuide == null && isSessionActive && currentReps > 0 &&
+                SystemClock.elapsedRealtime() - lastRepChangeTime > 30_000L
+            ) {
+                saveSession(lastRepChangeTime)
             }
-            
-            reps = currentReps
-            delay(50) // Faster polling for smooth UI
+            delay(50)
         }
     }
 
     fun applyExercise(newType: ExerciseType) {
-        exercise = newType
-        onExerciseChange(newType)
-        engine.reset()
-        reps = 0
-        xp = 0f
-        lastReps = 0
-        isSessionActive = false
-        sessionStartMs = 0L
+        if (exercise != newType) {
+            exercise = newType
+            onExerciseChange(newType)
+            resetSession()
+            workoutDetails = WorkoutDetailsDraft()
+        }
     }
-    
+
     val isDark = androidx.compose.foundation.isSystemInDarkTheme() || MaterialTheme.colorScheme.background.red < 0.5f
     val textColor = if (isDark) Color.White else Color.Black
 
@@ -152,7 +238,7 @@ fun WorkoutSessionScreen(
             ) {
                 // Back Button
                 GlassCard(modifier = Modifier.size(48.dp)) {
-                    IconButton(onClick = onBack, modifier = Modifier.fillMaxSize()) {
+                    IconButton(onClick = onBack, enabled = !isSaving, modifier = Modifier.fillMaxSize()) {
                         Icon(Icons.Default.ArrowBack, "Back", tint = textColor)
                     }
                 }
@@ -168,9 +254,9 @@ fun WorkoutSessionScreen(
                         .background(gradientBrush)
                         .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(24.dp))
                 ) {
-                    TextButton(onClick = { showExerciseSheet = true }) {
+                    TextButton(onClick = { showExerciseSheet = true }, enabled = !isSaving) {
                         Text(
-                            exercise.name.replace("_", " "), 
+                            additionalExercise?.label ?: exercise.name.replace("_", " "),
                             style = MaterialTheme.typography.titleMedium,
                             color = Color.White
                         )
@@ -180,7 +266,7 @@ fun WorkoutSessionScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassCard(modifier = Modifier.size(48.dp)) {
-                        IconButton(onClick = { showHistory = true }, modifier = Modifier.fillMaxSize()) {
+                        IconButton(onClick = { showHistory = true }, enabled = !isSaving, modifier = Modifier.fillMaxSize()) {
                             Icon(Icons.Default.History, "History", tint = textColor)
                         }
                     }
@@ -188,6 +274,7 @@ fun WorkoutSessionScreen(
                         IconToggleButton(
                             checked = autoMode,
                             onCheckedChange = { autoMode = it },
+                            enabled = !isSaving,
                             modifier = Modifier.fillMaxSize()
                         ) {
                             Text(
@@ -214,14 +301,18 @@ fun WorkoutSessionScreen(
                     mutableStateOf(exercise == ExerciseType.PULLUP || exercise == ExerciseType.BURPEES)
                 }
                 val camSelector = if (isBackCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
-                key(camSelector) {
-                    PreviewCameraView(
-                        engine = engine,
-                        modifier = Modifier.fillMaxSize(),
-                        performanceSettings = performanceSettings,
-                        showLandmarks = performanceSettings.showLandmarks,
-                        cameraSelector = camSelector
-                    )
+                if (hasCameraPermission) {
+                    key(camSelector, exercise) {
+                        PreviewCameraView(
+                            engine = engine,
+                            trackingEnabled = !isSaving && !showHistory && !showExerciseSheet && editDetails == null && currentGuide == null &&
+                                (isSessionActive || autoMode),
+                            modifier = Modifier.fillMaxSize(),
+                            performanceSettings = performanceSettings,
+                            showLandmarks = performanceSettings.showLandmarks,
+                            cameraSelector = camSelector
+                        )
+                    }
                 }
                 
                 // Top floating pills inside camera
@@ -235,7 +326,12 @@ fun WorkoutSessionScreen(
                         shape = RoundedCornerShape(16.dp)
                     ) {
                         Text(
-                            if (exercise == ExerciseType.BURPEES) "⛶ Full Body in Frame" else "⛶ Frame your body",
+                            when {
+                                additionalExercise?.sideView == true -> "⛶ Side view"
+                                additionalExercise != null -> "⛶ Front view"
+                                exercise == ExerciseType.BURPEES -> "⛶ Full Body in Frame"
+                                else -> "⛶ Frame your body"
+                            },
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             color = Color.White,
                             fontSize = 12.sp
@@ -262,13 +358,12 @@ fun WorkoutSessionScreen(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    val isPlank = exercise == ExerciseType.PLANK
-                    val depth = if (isPlank) (feedback.formScore / 100f).coerceIn(0f, 1f) else (feedback.depthPercent / 100f).coerceIn(0f, 1f)
-                    val isHoldingPlank = feedback.stage == "holding"
-                    val rangeOk = if (isPlank) isHoldingPlank else feedback.rangeOk
+                    val depth = if (isTimedHold) (feedback.formScore / 100f).coerceIn(0f, 1f) else (feedback.depthPercent / 100f).coerceIn(0f, 1f)
+                    val isHolding = feedback.stage == "holding"
+                    val rangeOk = if (isTimedHold) isHolding else feedback.rangeOk
                     val color = when {
-                        isPlank && isHoldingPlank -> Color(0xFF00E676)
-                        isPlank && feedback.stage == "misaligned" -> Color(0xFFFF9100)
+                        isTimedHold && isHolding -> Color(0xFF00E676)
+                        isTimedHold && feedback.stage == "misaligned" -> Color(0xFFFF9100)
                         exercise == ExerciseType.BURPEES && feedback.stage == "down" -> Color(0xFF00E676)
                         exercise == ExerciseType.MOUNTAIN_CLIMBERS && feedback.stage == "holding" -> Color(0xFF00E676)
                         exercise == ExerciseType.RUSSIAN_TWISTS && feedback.stage == "down" -> Color(0xFF00E676)
@@ -296,27 +391,40 @@ fun WorkoutSessionScreen(
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = if (isPlank) "${reps}s" else "$reps",
+                            text = if (isTimedHold) "${reps}s" else "$reps",
                             style = MaterialTheme.typography.displayLarge.copy(
-                                fontSize = if (isPlank && reps >= 100) 56.sp else 72.sp,
+                                fontSize = if (isTimedHold && reps >= 100) 56.sp else 72.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
                         )
                         Text(
-                            text = if (isPlank) "HOLD TIME" else "REPS",
+                            text = if (isTimedHold) "HOLD TIME" else "REPS",
                             style = MaterialTheme.typography.labelLarge.copy(color = Color.White.copy(alpha = 0.8f))
                         )
+                    }
+                }
+                if (!hasCameraPermission) {
+                    Button(
+                        onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                        modifier = Modifier.align(Alignment.Center)
+                    ) {
+                        Text("Allow camera access")
                     }
                 }
             }
 
             // Middle section (Go Deeper & Subtitle / Plank Form)
-            val isPlank = exercise == ExerciseType.PLANK
-            val isHoldingPlank = feedback.stage == "holding"
-            val (pillColor, pillText) = when (exercise) {
+            val isHolding = feedback.stage == "holding"
+            val (pillColor, pillText) = if (additionalExercise != null) {
+                when (feedback.stage) {
+                    "holding" -> Color(0xFF4CAF50) to additionalExercise.returnHint
+                    "return" -> Color(0xFF4CAF50) to additionalExercise.returnHint
+                    else -> Color(0xFF8A2387) to additionalExercise.movementHint
+                }
+            } else when (exercise) {
                 ExerciseType.PLANK -> when {
-                    isHoldingPlank -> Color(0xFF4CAF50) to "Holding Plank (${feedback.formScore}%)"
+                    isHolding -> Color(0xFF4CAF50) to "Holding Plank (${feedback.formScore}%)"
                     feedback.stage == "misaligned" -> Color(0xFFFF7043) to "Align Body Straight!"
                     else -> Color(0xFF8A2387) to "Get in Plank Position"
                 }
@@ -359,12 +467,19 @@ fun WorkoutSessionScreen(
                 )
             }
 
-            Text(
-                "Push your limits. Become stronger.",
-                color = textColor.copy(alpha = 0.7f),
-                fontSize = 14.sp,
-                modifier = Modifier.offset(y = (-16).dp)
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    enabled = !isSaving,
+                    onClick = {
+                        editDetails = WorkoutDetailsDraft(
+                            workoutDetails.weight, workoutDetails.effort, workoutDetails.selectedMode, workoutDetails.tagsInput
+                        )
+                    }
+                ) { Text("Workout details") }
+                WorkoutGuides.forType(exercise)?.let { guide ->
+                    TextButton(enabled = !isSaving, onClick = { currentGuide = guide }) { Text("How to do it") }
+                }
+            }
 
             // Streak & Best Set Cards
             Row(
@@ -414,7 +529,7 @@ fun WorkoutSessionScreen(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text("Best Set", color = textColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                Text(if (isPlank) "${bestSet}s" else "$bestSet reps", color = Color(0xFFA259FF), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                Text(if (isTimedHold) "${bestSet}s" else "$bestSet reps", color = Color(0xFFA259FF), fontSize = 18.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                         Spacer(Modifier.weight(1f))
@@ -442,7 +557,8 @@ fun WorkoutSessionScreen(
                         verticalArrangement = Arrangement.Center
                     ) {
                         IconButton(
-                            onClick = { engine.reset(); reps = 0; xp = 0f; lastReps = 0; isSessionActive = false; sessionStartMs = 0L },
+                            onClick = { resetSession() },
+                            enabled = !isSaving,
                             modifier = Modifier.size(32.dp)
                         ) {
                             Icon(Icons.Default.Refresh, "Reset", tint = textColor)
@@ -452,7 +568,7 @@ fun WorkoutSessionScreen(
                 }
 
                 // Play/Pause/Save
-                val playActionIcon = if (isSessionActive && reps > 0) Icons.Default.Save else if (isSessionActive) Icons.Default.Pause else Icons.Default.PlayArrow
+                val playActionIcon = if (reps > 0) Icons.Default.Save else if (isSessionActive) Icons.Default.Pause else Icons.Default.PlayArrow
                 
                 Box(
                     modifier = Modifier
@@ -464,17 +580,18 @@ fun WorkoutSessionScreen(
                 ) {
                     IconButton(
                         onClick = {
-                            if (!isSessionActive) {
-                                sessionStartMs = System.currentTimeMillis()
+                            val now = SystemClock.elapsedRealtime()
+                            if (!isSessionActive && engine.getReps() == 0) {
+                                sessionStartMs = now
                                 isSessionActive = true
-                            } else if (reps > 0) {
-                                saveSession(repo, reps, xp, sessionStartMs, exercise, progressManager, onSessionSaved)
-                                engine.reset()
-                                reps = 0; xp = 0f; lastReps = 0; isSessionActive = false; sessionStartMs = 0L
+                            } else if (engine.getReps() > 0) {
+                                if (!isSessionActive) sessionStartMs = now
+                                saveSession(now)
                             } else {
-                                isSessionActive = false
+                                resetSession()
                             }
                         },
+                        enabled = hasCameraPermission && !isSaving,
                         modifier = Modifier.fillMaxSize()
                     ) {
                         Icon(playActionIcon, "Action", tint = Color.White, modifier = Modifier.size(48.dp))
@@ -500,29 +617,43 @@ fun WorkoutSessionScreen(
             }
         }
 
+        editDetails?.let { draft ->
+            AlertDialog(
+                onDismissRequest = { editDetails = null },
+                title = { Text("Workout details") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { WorkoutDetailsFields(draft) }
+                },
+                confirmButton = {
+                    TextButton(enabled = draft.valid, onClick = { workoutDetails = draft; editDetails = null }) { Text("Done") }
+                },
+                dismissButton = { TextButton(onClick = { editDetails = null }) { Text("Cancel") } }
+            )
+        }
+
         // Exercise Selection Sheet
         if (showExerciseSheet) {
             ModalBottomSheet(onDismissRequest = { showExerciseSheet = false }) {
                 Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                     Text("Select Workout", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(bottom = 16.dp))
                     
-                    val categories = mapOf(
-                        "Essentials" to listOf(ExerciseType.PUSHUP, ExerciseType.SQUAT, ExerciseType.LUNGES),
-                        "Lower Body" to listOf(ExerciseType.CALF_RAISES, ExerciseType.GLUTE_BRIDGES),
-                        "Upper Body" to listOf(ExerciseType.SHOULDER_PRESS, ExerciseType.BICEP_LEFT, ExerciseType.BICEP_RIGHT, ExerciseType.TRICEP_DIPS, ExerciseType.LATERAL_RAISES, ExerciseType.PULLUP),
-                        "Core & Abs" to listOf(ExerciseType.PLANK, ExerciseType.CRUNCHES, ExerciseType.LEG_RAISES, ExerciseType.RUSSIAN_TWISTS),
-                        "Cardio & Agility" to listOf(ExerciseType.BURPEES, ExerciseType.MOUNTAIN_CLIMBERS, ExerciseType.JUMPING_JACKS, ExerciseType.HIGH_KNEES)
-                    )
-                    
-                    categories.forEach { (category, types) ->
-                        Text(category, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 8.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            types.forEach { type ->
-                                FilterChip(
-                                    selected = exercise == type,
-                                    onClick = { applyExercise(type); showExerciseSheet = false },
-                                    label = { Text(com.example.workouttracker.Utils.capitalize(type.name.replace("_", " ").lowercase())) }
-                                )
+                    val all = WorkoutGuides.all.filter { it.exercise != null }
+                    val pinned = pinnedWorkouts.mapNotNull { id -> all.firstOrNull { it.id == id } }
+                    val categories = all.filter { it.id !in pinnedWorkouts }.groupBy { it.category }
+                    (listOf("Pinned" to pinned) + categories.toList()).forEach { (category, guides) ->
+                        if (guides.isNotEmpty()) {
+                            Text(category, style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 8.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                guides.forEach { guide ->
+                                    guide.exercise?.let { type ->
+                                        FilterChip(
+                                            selected = exercise == type,
+                                            onClick = { applyExercise(type); showExerciseSheet = false },
+                                            label = { Text(guide.title) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -531,55 +662,18 @@ fun WorkoutSessionScreen(
             }
         }
 
+        currentGuide?.let { guide -> WorkoutGuideDialog(guide, onClose = { currentGuide = null }) }
+
         if (showHistory) {
             ModalBottomSheet(onDismissRequest = { showHistory = false }) {
                 HistoryScreen(
                     repo = repo,
                     progressManager = progressManager,
                     xpPrefs = xpPrefs,
-                    onDataChanged = {
-                        progressManager?.let { pm ->
-                            CoroutineScope(Dispatchers.IO).launch {
-                                pm.recalculateDailyProgress()
-                            }
-                        }
-                    },
+                    onDataChanged = onSessionSaved,
                     onBack = { showHistory = false }
                 )
             }
-        }
-    }
-}
-
-private fun saveSession(
-    repo: SessionRepository,
-    reps: Int,
-    xp: Float,
-    sessionStartMs: Long,
-    exercise: ExerciseType,
-    progressManager: ProgressManager?,
-    onSessionSaved: ((Float) -> Unit)?
-) {
-    val istZone = ZoneId.of("Asia/Kolkata")
-    val now = ZonedDateTime.now(istZone)
-    val currentTs = now.toInstant().toEpochMilli()
-    val durationSecs = if (sessionStartMs > 0) ((currentTs - sessionStartMs) / 1000f) else 0f
-    val timestampIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-    val session = com.example.workouttracker.db.SessionEntity(
-        timestampIso = timestampIso,
-        exercise = exercise.name.lowercase(),
-        reps = reps,
-        durationSeconds = durationSecs,
-        totalXp = xp
-    )
-    CoroutineScope(Dispatchers.IO).launch {
-        repo.insertSession(session)
-        val prof = repo.getProfile()
-        val currentXp = prof?.totalXp ?: 0f
-        repo.upsertProfile(currentXp + xp)
-        progressManager?.recalculateDailyProgress()
-        withContext(Dispatchers.Main) {
-            onSessionSaved?.invoke(xp)
         }
     }
 }

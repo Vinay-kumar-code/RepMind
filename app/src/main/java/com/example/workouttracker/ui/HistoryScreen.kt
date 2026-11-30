@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -34,6 +36,11 @@ import com.example.workouttracker.LevelSystem
 import com.example.workouttracker.ProgressManager
 import com.example.workouttracker.Utils
 import com.example.workouttracker.XpPreferences
+import com.example.workouttracker.AdditionalExercise
+import com.example.workouttracker.WorkoutMode
+import com.example.workouttracker.isTimedHoldExercise
+import com.example.workouttracker.RouteCodec
+import com.example.workouttracker.decodeIntervals
 import com.example.workouttracker.db.SessionEntity
 import com.example.workouttracker.db.SessionRepository
 import kotlinx.coroutines.Dispatchers
@@ -42,8 +49,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
-import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
@@ -93,6 +101,10 @@ fun HistoryScreen(
     var selectedMonth by remember { mutableStateOf(java.time.LocalDate.now().monthValue) }
     var expandedYear by remember { mutableStateOf(false) }
     var expandedMonth by remember { mutableStateOf(false) }
+    var tagQuery by remember { mutableStateOf("") }
+    var modeFilter by remember { mutableStateOf<WorkoutMode?>(null) }
+    var showModeFilter by remember { mutableStateOf(false) }
+    var routeSession by remember { mutableStateOf<SessionEntity?>(null) }
 
     var editingSession by remember { mutableStateOf<SessionEntity?>(null) }
     var deletingSession by remember { mutableStateOf<SessionEntity?>(null) }
@@ -101,7 +113,7 @@ fun HistoryScreen(
         coroutineScope.launch {
             val sessions = withContext(Dispatchers.IO) { repo.getAllSessions() }
             allSessions = sessions.filter { !it.exercise.startsWith("Achievement", ignoreCase = true) }
-                .sortedByDescending { it.timestampIso }
+                .sortedByDescending { Utils.parseTimestamp(it.timestampIso) }
             isLoading = false
         }
     }
@@ -114,23 +126,19 @@ fun HistoryScreen(
         if (allSessions.isEmpty()) listOf(java.time.LocalDate.now().year)
         else {
             allSessions.mapNotNull {
-                try {
-                    val instant = try { OffsetDateTime.parse(it.timestampIso).toInstant() } catch (_: Exception) { Instant.parse(it.timestampIso) }
-                    instant.atZone(ZoneId.systemDefault()).year
-                } catch (e: Exception) { null }
+                Utils.parseTimestamp(it.timestampIso)?.atZone(ZoneId.systemDefault())?.year
             }.distinct().sortedDescending()
         }
     }
 
     val months = (1..12).map { java.time.Month.of(it).getDisplayName(java.time.format.TextStyle.FULL, Locale.getDefault()) }
 
-    val filteredSessions = remember(allSessions, selectedYear, selectedMonth) {
+    val filteredSessions = remember(allSessions, selectedYear, selectedMonth, tagQuery, modeFilter) {
         allSessions.filter {
-            try {
-                val instant = try { OffsetDateTime.parse(it.timestampIso).toInstant() } catch (_: Exception) { Instant.parse(it.timestampIso) }
-                val zdt = instant.atZone(ZoneId.systemDefault())
-                zdt.year == selectedYear && zdt.monthValue == selectedMonth
-            } catch (e: Exception) { false }
+            val date = Utils.parseTimestamp(it.timestampIso)?.atZone(ZoneId.systemDefault())
+            date?.year == selectedYear && date.monthValue == selectedMonth &&
+                (modeFilter == null || it.workoutMode == modeFilter?.name) &&
+                (tagQuery.isBlank() || it.tags.split(',').any { tag -> tag.contains(tagQuery.trim(), ignoreCase = true) })
         }
     }
 
@@ -177,6 +185,20 @@ fun HistoryScreen(
                 }
             }
 
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(tagQuery, { tagQuery = it.take(24) }, label = { Text("Filter by tag") },
+                    singleLine = true, modifier = Modifier.weight(1f))
+                Box {
+                    OutlinedButton(onClick = { showModeFilter = true }) { Text(modeFilter?.label ?: "All modes") }
+                    DropdownMenu(showModeFilter, { showModeFilter = false }) {
+                        DropdownMenuItem(text = { Text("All modes") }, onClick = { modeFilter = null; showModeFilter = false })
+                        WorkoutMode.entries.forEach { mode ->
+                            DropdownMenuItem(text = { Text(mode.label) }, onClick = { modeFilter = mode; showModeFilter = false })
+                        }
+                    }
+                }
+            }
+
             // Legend
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -202,7 +224,7 @@ fun HistoryScreen(
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
                     items(filteredSessions, key = { it.id }) { session ->
-                        val name = Utils.capitalize(session.exercise.replace("_", " "))
+                        val name = AdditionalExercise.forName(session.exercise)?.label ?: Utils.capitalize(session.exercise.replace("_", " "))
                         Card(
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -217,6 +239,9 @@ fun HistoryScreen(
                                     val details = if (isCardio) {
                                         val km = session.distanceMeters / 1000.0
                                         "${session.reps} steps • ${String.format(Locale.US, "%.2f", km)} km • $durationMins mins • ${String.format(Locale.US, "%.1f", session.totalXp)} XP"
+                                    } else if (isTimedHoldExercise(session.exercise)) {
+                                        val seconds = if (session.reps > 0) session.reps else session.durationSeconds.toInt()
+                                        "${Utils.formatDuration(seconds.toFloat())} hold • ${String.format(Locale.US, "%.2f", session.totalXp)} XP"
                                     } else if (durationMins > 0 && session.reps > 0) {
                                         "${session.reps} reps • $durationMins mins • ${String.format(Locale.US, "%.2f", session.totalXp)} XP"
                                     } else if (durationMins > 0) {
@@ -225,7 +250,21 @@ fun HistoryScreen(
                                         "${session.reps} reps • ${String.format(Locale.US, "%.2f", session.totalXp)} XP"
                                     }
                                     val dateStr = session.timestampIso.take(16).replace("T", " ")
-                                    Text("$details\n$dateStr")
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text("$details\n$dateStr")
+                                        val privateDetails = listOfNotNull(
+                                            WorkoutMode.labelOf(session.workoutMode),
+                                            session.loadKg?.let { "$it kg" },
+                                            session.effort?.let { "Effort $it/10" },
+                                            session.tags.takeIf { it.isNotBlank() }
+                                        )
+                                        if (privateDetails.isNotEmpty()) Text(privateDetails.joinToString(" · "))
+                                        if (session.routeJson.isNotBlank() || session.intervalsJson.isNotBlank()) {
+                                            TextButton(onClick = { routeSession = session }) {
+                                                Text(if (session.routeJson.isNotBlank()) "View route" else "View intervals")
+                                            }
+                                        }
+                                    }
                                 },
                                 trailingContent = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -248,6 +287,27 @@ fun HistoryScreen(
         }
     }
 
+    routeSession?.let { session ->
+        val route = remember(session.routeJson) { RouteCodec.decode(session.routeJson) }
+        val (stages, completed) = remember(session.intervalsJson) { decodeIntervals(session.intervalsJson) }
+        AlertDialog(
+            onDismissRequest = { routeSession = null },
+            title = { Text(if (route.isNotEmpty()) "Saved route" else "Workout intervals") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (route.isNotEmpty()) RouteMap(route, Modifier.fillMaxWidth().height(210.dp))
+                    Text(String.format(Locale.getDefault(), "%.2f km · %s", session.distanceMeters / 1_000,
+                        Utils.formatDuration(session.durationSeconds)))
+                    if (stages.isNotEmpty()) {
+                        Text("$completed of ${stages.size} stages completed")
+                        stages.forEachIndexed { index, stage -> Text("${index + 1}. ${stage.label}") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { routeSession = null }) { Text("Close") } }
+        )
+    }
+
     // Edit Workout Dialog
     editingSession?.let { session ->
         EditWorkoutDialog(
@@ -258,12 +318,6 @@ fun HistoryScreen(
                 editingSession = null
                 coroutineScope.launch(Dispatchers.IO) {
                     repo.updateSession(updatedSession)
-                    
-                    // Recalculate total XP
-                    val all = repo.getAllSessions()
-                    val totalXp = all.sumOf { it.totalXp.toDouble() }.toFloat()
-                    val profile = repo.getProfile()
-                    repo.upsertProfile(totalXp, profile?.name)
                     
                     // Recalculate daily progress
                     progressManager?.recalculateDailyProgress()
@@ -292,10 +346,6 @@ fun HistoryScreen(
                         coroutineScope.launch(Dispatchers.IO) {
                             repo.deleteSession(idToDelete)
                             
-                            val all = repo.getAllSessions()
-                            val totalXp = all.sumOf { it.totalXp.toDouble() }.toFloat()
-                            val profile = repo.getProfile()
-                            repo.upsertProfile(totalXp, profile?.name)
                             
                             progressManager?.recalculateDailyProgress()
                             
@@ -326,14 +376,34 @@ private fun EditWorkoutDialog(
     onDismiss: () -> Unit,
     onSave: (SessionEntity) -> Unit
 ) {
+    val workoutDetails = remember(session.id) {
+        WorkoutDetailsDraft(session.loadKg, session.effort, session.workoutMode, session.tags)
+    }
     var exerciseName by remember { mutableStateOf(session.exercise) }
-    var repsText by remember { mutableStateOf(session.reps.toString()) }
-    var durationMinsText by remember { mutableStateOf(((session.durationSeconds / 60).toInt()).toString()) }
-    var xpText by remember { mutableStateOf(String.format(Locale.US, "%.2f", session.totalXp)) }
+    val manualHold = session.isManual && isTimedHoldExercise(session.exercise)
+    val originalCount = if (manualHold && session.reps == 0) session.durationSeconds.toInt() else session.reps
+    var repsText by remember { mutableStateOf(originalCount.toString()) }
+    val initialDuration = remember(session) { String.format(Locale.US, "%.2f", session.durationSeconds / 60f) }
+    val initialXp = remember(session) { String.format(Locale.US, "%.2f", session.totalXp) }
+    var durationMinsText by remember { mutableStateOf(initialDuration) }
+    var xpText by remember { mutableStateOf(initialXp) }
     var timestampIso by remember { mutableStateOf(session.timestampIso) }
     
     var showDatePicker by remember { mutableStateOf(false) }
-    val datePickerState = rememberDatePickerState()
+    val zone = ZoneId.systemDefault()
+    val sessionDateTime = Utils.parseTimestamp(timestampIso)?.atZone(zone)
+    val datePickerState = rememberDatePickerState(
+        initialSelectedDateMillis = sessionDateTime?.toLocalDate()?.atStartOfDay(ZoneOffset.UTC)
+            ?.toInstant()?.toEpochMilli()
+    )
+    val updatedReps = repsText.toIntOrNull()?.takeIf { it >= 0 }
+    val updatedDuration = when {
+        manualHold && updatedReps != null && updatedReps != originalCount -> updatedReps.toFloat()
+        durationMinsText == initialDuration -> session.durationSeconds
+        else -> durationMinsText.toFloatOrNull()?.times(60f)?.takeIf { it.isFinite() && it >= 0f }
+    }
+    val updatedXp = if (xpText == initialXp) session.totalXp
+        else xpText.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f }
 
     if (showDatePicker) {
         DatePickerDialog(
@@ -341,15 +411,11 @@ private fun EditWorkoutDialog(
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let { ms ->
-                        val localDate = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalDate()
-                        // Keep current time if possible
-                        try {
-                            val odt = OffsetDateTime.parse(timestampIso)
-                            val updatedOdt = odt.withYear(localDate.year).withMonth(localDate.monthValue).withDayOfMonth(localDate.dayOfMonth)
-                            timestampIso = updatedOdt.format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-                        } catch (e: Exception) {
-                            timestampIso = localDate.atStartOfDay(ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-                        }
+                        val localDate = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate()
+                        val localTime = sessionDateTime?.toLocalTime()
+                        val dateTime = if (localTime == null) localDate.atStartOfDay(zone)
+                            else localDate.atTime(localTime).atZone(zone)
+                        timestampIso = dateTime.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
                     }
                     showDatePicker = false
                 }) { Text("OK") }
@@ -367,7 +433,7 @@ private fun EditWorkoutDialog(
         title = { Text("Edit Workout") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedTextField(
@@ -382,17 +448,19 @@ private fun EditWorkoutDialog(
                     OutlinedTextField(
                         value = repsText,
                         onValueChange = { repsText = it },
-                        label = { Text("Reps") },
+                        label = { Text(if (isTimedHoldExercise(exerciseName)) "Hold seconds" else "Reps") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
                     )
-                    OutlinedTextField(
-                        value = durationMinsText,
-                        onValueChange = { durationMinsText = it },
-                        label = { Text("Duration (mins)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (!manualHold) {
+                        OutlinedTextField(
+                            value = durationMinsText,
+                            onValueChange = { durationMinsText = it },
+                            label = { Text("Duration (mins)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 Row(
@@ -409,8 +477,8 @@ private fun EditWorkoutDialog(
                     )
                     OutlinedButton(
                         onClick = {
-                            val r = repsText.toIntOrNull() ?: 0
-                            val d = durationMinsText.toIntOrNull() ?: 0
+                            val r = updatedReps ?: 0
+                            val d = ((updatedDuration ?: 0f) / 60f).toInt()
                             val currentRates = xpPrefs?.rates?.value
                             val calcXp = if (r > 0) {
                                 LevelSystem.xpForStandardExercise(exerciseName, r, currentRates)
@@ -424,31 +492,32 @@ private fun EditWorkoutDialog(
                     }
                 }
 
+                WorkoutDetailsFields(workoutDetails)
+
                 OutlinedButton(
                     onClick = { showDatePicker = true },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.DateRange, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Date: ${timestampIso.take(10)}")
+                    Text("Date: ${sessionDateTime?.toLocalDate() ?: timestampIso.take(10)}")
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val finalReps = repsText.toIntOrNull() ?: 0
-                    val finalDurationMins = durationMinsText.toIntOrNull() ?: 0
-                    val finalXp = xpText.toFloatOrNull() ?: session.totalXp
-                    val updated = session.copy(
-                        exercise = exerciseName.trim().ifBlank { session.exercise },
-                        reps = finalReps,
-                        durationSeconds = (finalDurationMins * 60).toFloat(),
-                        totalXp = finalXp,
-                        timestampIso = timestampIso
-                    )
-                    onSave(updated)
-                }
+                    if (updatedReps != null && updatedDuration != null && updatedXp != null && workoutDetails.valid) {
+                        onSave(workoutDetails.applyTo(session.copy(
+                            exercise = exerciseName.trim().ifBlank { session.exercise },
+                            reps = if (manualHold && session.reps == 0) 0 else updatedReps,
+                            durationSeconds = updatedDuration,
+                            totalXp = updatedXp,
+                            timestampIso = timestampIso
+                        )))
+                    }
+                },
+                enabled = updatedReps != null && updatedDuration != null && updatedXp != null && workoutDetails.valid
             ) {
                 Text("Save")
             }
@@ -474,7 +543,7 @@ private fun shareSessionImage(context: Context, session: SessionEntity) {
         textAlign = Paint.Align.CENTER
     }
     
-    val name = Utils.capitalize(session.exercise.replace("_", " "))
+    val name = AdditionalExercise.forName(session.exercise)?.label ?: Utils.capitalize(session.exercise.replace("_", " "))
     canvas.drawText("RepMind", width / 2f, 120f, paint)
     
     paint.textSize = 60f
@@ -483,7 +552,11 @@ private fun shareSessionImage(context: Context, session: SessionEntity) {
     
     paint.color = android.graphics.Color.WHITE
     paint.textSize = 50f
-    canvas.drawText("${session.reps} Reps", width / 2f, 350f, paint)
+    val count = if (isTimedHoldExercise(session.exercise)) {
+        val seconds = if (session.reps > 0) session.reps else session.durationSeconds.toInt()
+        "${Utils.formatDuration(seconds.toFloat())} hold"
+    } else "${session.reps} Reps"
+    canvas.drawText(count, width / 2f, 350f, paint)
     
     paint.textSize = 40f
     paint.color = android.graphics.Color.LTGRAY

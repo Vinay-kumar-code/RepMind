@@ -4,8 +4,9 @@ import android.content.Context
 import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "sessions")
+@Entity(tableName = "sessions", indices = [Index(value = ["healthConnectRecordId"], unique = true)])
 data class SessionEntity(
     @PrimaryKey(autoGenerate = true) 
     val id: Long = 0,
@@ -18,7 +19,17 @@ data class SessionEntity(
     val isManual: Boolean = false,
     val syncedToHealthConnect: Boolean = false,
     val distanceMeters: Double = 0.0,
-    val caloriesBurned: Double = 0.0
+    val caloriesBurned: Double = 0.0,
+    val loadKg: Double? = null,
+    val effort: Int? = null,
+    @ColumnInfo(defaultValue = "''") val workoutMode: String = "",
+    @ColumnInfo(defaultValue = "''") val tags: String = "",
+    @ColumnInfo(defaultValue = "''") val routeJson: String = "",
+    @ColumnInfo(defaultValue = "''") val intervalsJson: String = "",
+    val walkingSteps: Int? = null,
+    val runningMeters: Double? = null,
+    val healthConnectRecordId: String? = null,
+    @ColumnInfo(defaultValue = "0") val pendingHealthMetrics: Int = 0
 )
 
 @Entity(tableName = "daily_progress")
@@ -26,7 +37,7 @@ data class DailyProgressEntity(
     @PrimaryKey val date: String, // YYYY-MM-DD
     val pushups: Int = 0,
     val squats: Int = 0,
-    val plankSeconds: Int = 0, // legacy column retained (ignored in logic)
+    val plankSeconds: Int = 0,
     val bicepLeft: Int = 0,
     val bicepRight: Int = 0,
     val goalsMet: Boolean = false,
@@ -47,6 +58,14 @@ data class UserProfileEntity(
     val mapsApiKey: String = ""
 )
 
+@Entity(tableName = "training_goals", indices = [Index(value = ["date", "metric"], unique = true)])
+data class TrainingGoalEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val date: String,
+    val metric: String,
+    val target: Int
+)
+
 @Dao
 interface SessionDao {
     @Insert
@@ -58,23 +77,41 @@ interface SessionDao {
     @Query("SELECT * FROM sessions ORDER BY id DESC")
     suspend fun getAll(): List<SessionEntity>
 
+    @Query("SELECT * FROM sessions ORDER BY id DESC")
+    fun observeSessions(): Flow<List<SessionEntity>>
+
+    @Query("SELECT * FROM training_goals ORDER BY date, id")
+    fun observeTrainingGoals(): Flow<List<TrainingGoalEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveTrainingGoal(goal: TrainingGoalEntity)
+
+    @Query("DELETE FROM training_goals WHERE id = :id")
+    suspend fun deleteTrainingGoal(id: Long)
+
     @Query("SELECT * FROM sessions WHERE syncedToNotion = 0")
     suspend fun getUnsyncedSessions(): List<SessionEntity>
 
     @Query("UPDATE sessions SET syncedToNotion = 1 WHERE id IN (:ids)")
     suspend fun markSessionsSynced(ids: List<Long>)
 
-    @Query("SELECT * FROM sessions WHERE syncedToHealthConnect = 0 AND LOWER(exercise) != 'steps'")
+    @Query("SELECT * FROM sessions WHERE (syncedToHealthConnect = 0 OR pendingHealthMetrics != 0) AND LOWER(exercise) != 'steps' AND LOWER(exercise) NOT LIKE 'achievement:%'")
     suspend fun getUnsyncedToHealthConnect(): List<SessionEntity>
 
-    @Query("UPDATE sessions SET syncedToHealthConnect = 1 WHERE id IN (:ids)")
-    suspend fun markSessionsSyncedToHealthConnect(ids: List<Long>)
+    @Query("UPDATE sessions SET syncedToHealthConnect = 1, pendingHealthMetrics = :pending WHERE id = :id")
+    suspend fun markSessionSyncedToHealthConnect(id: Long, pending: Int)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(sessions: List<SessionEntity>)
 
+    @Query("SELECT id FROM sessions WHERE timestampIso = :timestamp AND exercise = :exercise AND isManual = 0 LIMIT 1")
+    suspend fun getSavedCardioId(timestamp: String, exercise: String): Long?
+
     @Query("SELECT * FROM sessions WHERE id = :id")
     suspend fun getById(id: Long): SessionEntity?
+
+    @Query("SELECT * FROM sessions WHERE LOWER(exercise) = 'steps' AND substr(timestampIso, 1, 10) = :date ORDER BY id DESC LIMIT 1")
+    suspend fun getStepSessionForDate(date: String): SessionEntity?
 
     @Query("DELETE FROM sessions WHERE id = :id")
     suspend fun deleteById(id: Long)
@@ -91,15 +128,21 @@ interface SessionDao {
     @Query("SELECT SUM(totalXp) FROM sessions")
     suspend fun getTotalXp(): Float?
 
-    @Query("SELECT MAX(reps) FROM sessions WHERE exercise = :exercise")
+    @Query("SELECT MAX(reps) FROM sessions WHERE exercise = :exercise COLLATE NOCASE")
     suspend fun getBestSetForExercise(exercise: String): Int?
+
+    @Query("""
+        SELECT MAX(CASE WHEN reps > 0 THEN reps ELSE durationSeconds END) FROM sessions
+        WHERE REPLACE(LOWER(exercise), '_', ' ') = REPLACE(LOWER(:exercise), '_', ' ')
+    """)
+    suspend fun getBestHoldSeconds(exercise: String): Float?
 
     @Query("SELECT SUM(totalXp) FROM sessions WHERE timestampIso >= :startDate AND timestampIso <= :endDate")
     suspend fun getXpSumBetween(startDate: String, endDate: String): Float?
 
     // Daily progress
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertDaily(progress: DailyProgressEntity)
+    suspend fun upsertDaily(progress: List<DailyProgressEntity>)
 
     @Query("SELECT * FROM daily_progress WHERE date = :date")
     suspend fun getDaily(date: String): DailyProgressEntity?
@@ -119,8 +162,8 @@ interface SessionDao {
 }
 
 @Database(
-    entities = [SessionEntity::class, DailyProgressEntity::class, UserProfileEntity::class],
-    version = 11,
+    entities = [SessionEntity::class, DailyProgressEntity::class, UserProfileEntity::class, TrainingGoalEntity::class],
+    version = 13,
     exportSchema = false
 )
 abstract class SessionDatabase : RoomDatabase() {
@@ -221,13 +264,36 @@ abstract class SessionDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN loadKg REAL")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN effort INTEGER")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN workoutMode TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN routeJson TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN intervalsJson TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN walkingSteps INTEGER")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN runningMeters REAL")
+                db.execSQL("CREATE TABLE IF NOT EXISTS training_goals (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, date TEXT NOT NULL, metric TEXT NOT NULL, target INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_training_goals_date_metric ON training_goals(date, metric)")
+            }
+        }
+
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN healthConnectRecordId TEXT")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN pendingHealthMetrics INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_sessions_healthConnectRecordId ON sessions(healthConnectRecordId)")
+            }
+        }
+
         fun getInstance(context: Context): SessionDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     SessionDatabase::class.java,
                     "session_database"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_9_11)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_9_11, MIGRATION_11_12, MIGRATION_12_13)
                  .fallbackToDestructiveMigration()
                  .build()
                 INSTANCE = instance

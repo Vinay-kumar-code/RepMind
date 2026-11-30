@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Competition administration · RepMind</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/site.js" defer></script>
+</head>
+<body>
+  <header class="site-header"><a class="brand" href="/">RepMind <span>Community</span></a><nav aria-label="Navigation"><a href="/#competitions">View competitions</a></nav></header>
+  <main id="administration">
+    <section class="intro"><h1>Create a competition</h1><p>Choose what to track, the goal, and when the competition opens and closes.</p></section>
+    <div class="layout">
+      <section class="panel">
+        <form id="competition-form">
+          <label>Competition title<input name="title" required maxlength="80"></label>
+          <label>Description<input name="description" maxlength="350"></label>
+          <div class="form-row">
+            <label>Metric <select name="metric" id="admin-metric"></select></label>
+            <label>Target<input name="target" type="number" required min="1" max="1000000000" step="1"></label>
+          </div>
+          <div class="form-row">
+            <label>Start date and time<input name="starts" type="datetime-local" required></label>
+            <label>End date and time<input name="ends" type="datetime-local" required></label>
+          </div>
+          <label>Admin token<input name="token" type="password" autocomplete="off" required></label>
+          <button type="submit">Publish competition</button>
+          <p id="form-status" role="status"></p>
+        </form>
+      </section>
+      <section class="panel" aria-labelledby="published-title"><h2 id="published-title">Published competitions</h2><div id="published-list" aria-live="polite"><p>Loading competitions…</p></div></section>
+    </div>
+  </main>
+  <footer><a href="/">Return to the community</a></footer>
+</body>
+</html>

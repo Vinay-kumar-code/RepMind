@@ -1,240 +1,80 @@
-# Track Mate V2 (formerly RepMind) – AI-Powered Workout Tracker
+# RepMind | Track Mate V4
 
-Track Mate V2 is a modern Android workout tracking app that uses real-time AI pose detection to automatically count reps, score your form, and track your fitness progress over time. Built with Kotlin, Jetpack Compose, CameraX, and MediaPipe Tasks Vision.
+RepMind is an open-source Android workout tracker. Track Mate V4 is the name shown on your device. Use the camera to count reps and time holds, track walks and runs, and plan your training. Camera processing, exercise guides, saved routes, and workout history work offline.
 
-## Features
+## What you can track
 
-### 🎯 AI-Powered Workout Tracking
-- **Real-time Pose Detection** – MediaPipe Pose Landmarker analyzes your form in real-time
-- **Automatic Rep Counting** – Counts reps automatically from camera input
-- **Multi-Exercise Support** – Supports Pushups, Squats, Lunges, Bicep Curls (Left/Right), Shoulder Press, and Jumping Jacks
-- **Form Quality Scoring** – AI evaluates your form and awards XP accordingly
-- **Live Feedback** – See your rep count, XP, and status update in real-time
-- **Auto Workout Mode** – Automatically starts session on first rep and auto-saves after inactivity
+| Feature | What it does |
+| --- | --- |
+| Camera workouts | Count reps or time holds for 31 exercises using the on-device MediaPipe pose model. Exercises include push-ups, squats, pull-ups, Romanian deadlifts, bent-over rows, burpees, chair sit-to-stands, and wall sits. |
+| Exercise guides and pins | Find illustrated setup and movement cues for all 35 built-in activities in **Workouts**. Bookmark an activity to move it to the top of the library. Pinned camera exercises also appear first in the session picker. |
+| Outdoor cardio | Track walks and runs with the screen off after starting in the app. Save the GPS route and view its trace from **History**, including offline. |
+| Intervals and treadmill | Alternate walking and running with time- or distance-based stages. Indoor mode uses steps to estimate distance and lets you enter the treadmill distance before saving. |
+| Manual logging | Log workouts, including cycling and swimming. Add weight in kilograms, effort from 1 to 10, a workout mode, and tags where supported. |
+| Training and progress | Set goals in the weekly training plan and see how saved workouts count toward them. Review personal record history, workout trends, streaks, and XP. |
 
-### 📊 Analytics & Progress Tracking
-- **Workout History** – Detailed list of all past sessions with stats
-- **Calendar Streak** – Visualize your workout consistency with a monthly calendar view
-- **XP Stats** – Track XP earned Today, Past 7 Days, and Past 30 Days
-- **Reps Trend Chart** – Line chart showing daily rep progression (last 14 days)
-- **Activity Heatmap** – Visual representation of workout consistency
-- **Total Statistics** – Lifetime sessions, total reps, and total XP earned
+The camera needs a clear view of the joints used for the exercise. The illustrated guides show suggested positions and camera angles. Rep counts and form feedback are estimates based on visible landmarks.
 
-### 💎 Modern Android Stack
-- **Jetpack Compose + Material 3** – Beautiful, modern UI
-- **CameraX** – Smooth camera preview and frame processing
-- **Room Database** – Local persistence of all workout sessions
-- **Navigation Compose** – Seamless navigation between screens
-- **Kotlin Coroutines** – Efficient background processing
+## Settings and privacy
 
-## Requirements
+- **Health Connect** lets you grant step, workout import, and workout export access independently on supported devices. Use **Import recent workouts** or **Export pending workouts** to sync on demand. With step access, the app can reconcile yesterday's step total when you reopen it.
+- **Backups and integrations** includes JSON import and export and the optional Notion integration.
+- **Workouts**, **Goals and reminders**, and **Appearance** contain tracking, target, reminder, and display preferences.
 
-- **Android Studio**: Hedgehog (2023.1.1) or newer
-- **Android SDK**: 34
-- **Minimum API Level**: 26 (Android 8.0)
-- **Device**: Physical Android device with camera (strongly recommended)
-- **Java**: JDK 17+ (bundled with Android Studio)
+Workout history and route traces are stored locally. Public sharing starts off. If you choose to use a community server, go to **Settings → Sharing and competitions → Public profile and competitions**. Enter the server's HTTPS URL, choose a display name and the totals you want to share, then confirm publication. Available totals are walking steps, running distance, push-ups, squats, and active minutes. Competition participation is opt-in per event. GPS routes, weight, effort, tags, and full workout history are excluded from community uploads.
 
-## MediaPipe Model Setup ⚠️
+## Optional community server
 
-**Critical Step**: The app requires the MediaPipe model file to function.
+The independent Python and SQLite service in [`server/`](server/) serves the community website and versioned API. Participants can compare scores on public leaderboards. Project admins can schedule time-limited competitions from the admin page. Competition scores come from saved workouts and are self-reported by the app.
 
-1. **Download the model:**
-   - Visit: https://developers.google.com/mediapipe/solutions/vision/pose_landmarker
-   - Download `pose_landmarker_full.task` (full model)
+Set up, test, or deploy the service with the instructions in the [server README](server/README.md). Use a trusted HTTPS endpoint to connect a phone. The Android app can be built and used without running the service.
 
-2. **Add to project:**
-   - Create folder: `app/src/main/assets/`
-   - Place file as: `app/src/main/assets/pose_landmarker_full.task`
+## Build the Android app
 
-> Without this model file, pose detection will not work and the app cannot count reps.
+Clone the repository and open it in Android Studio.
 
-
-## Quick Start
-
-### 1. Clone & Open Project
-```bash
+```sh
 git clone https://github.com/Vinay-kumar-code/RepMind.git
 cd RepMind
 ```
 
-Open in Android Studio: `File > Open` → Select the `RepMind` folder
 
-### 2. Add MediaPipe Model
-- Download `pose_landmarker_full.task` (see above)
-- Place in `app/src/main/assets/pose_landmarker_full.task`
+Install JDK 17 and Android SDK Platform 34. The minimum supported device version is Android 8.0 (API 26). Open the repository in Android Studio so it can locate the SDK, or set up the SDK before running the Gradle wrapper. The [pose model](app/src/main/assets/pose_landmarker_full.task) is included in the repository.
 
-### 3. Build & Run
-```bash
-# Set JAVA_HOME (if needed)
-$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+**Windows PowerShell**
 
-# Build debug APK
-.\gradlew.bat assembleDebug
-
-# Or use Android Studio:
-# Click Run (▶️) and select your connected device
-```
-
-**Debug APK Location:** `app/build/outputs/apk/debug/app-debug.apk`
-
-### 4. Grant Permissions
-- Allow camera access when prompted
-- Position device so camera can see your upper body
-- Start your first workout!
-
-## How to Use
-
-1. **Start Workout** – Tap "Start Session" on the main screen
-2. **Select Exercise** – Choose from the list of available exercises
-3. **Auto Mode (Optional)** – Toggle "A" icon for auto-start/auto-save functionality
-4. **Position Camera** – Ensure your body is fully visible in the camera frame
-5. **Perform Reps** – The app automatically counts reps and scores form
-6. **Track Progress** – Watch your rep count and XP increase in real-time
-7. **Save Session** – Tap "Save Session" when you're done (or let Auto Mode handle it)
-8. **View History** – Check the Profile screen for streaks, XP stats, and history
-
-## Architecture & Components
-
-### Core Components
-
-#### 📹 **PoseClassifier** (`PoseClassifier.kt`)
-- Wraps MediaPipe Tasks Vision Pose Landmarker
-- Processes camera frames and extracts pose landmarks
-- Manages MediaPipe lifecycle and resource cleanup
-- Returns real-time pose data to the workout engine
-
-#### 🏋️ **WorkoutEngine** (`WorkoutEngine.kt`)
-- Pure Kotlin business logic (no Android dependencies)
-- Analyzes joint angles (elbows, shoulders, knees, hips) to detect exercise phases
-- Counts reps when complete down→up cycle is detected
-- Scores form quality and computes XP per rep
-- Provides callbacks for UI updates
-
-#### 💾 **Data Layer** (Room Database)
-- **SessionEntity** – Stores workout data (exercise, reps, duration, XP, timestamp)
-- **SessionDatabase** – Room database configuration
-- **SessionRepository** – Clean API for data operations (insert, query all sessions, XP stats)
-
-#### 📊 **VisualizationComponents** (`VisualizationComponents.kt`)
-- **CalendarView** – Custom Compose component for streak visualization
-- **LineChart** – Canvas-based chart for rep trends
-- **ContributionHeatMap** – Github-style activity grid
-
-## Project Structure
-
-```
-RepMind/
-├── app/
-│   ├── src/main/
-│   │   ├── assets/
-│   │   │   └── pose_landmarker_full.task       # MediaPipe model (add manually)
-│   │   ├── java/com/example/workouttracker/
-│   │   │   ├── MainActivity.kt                 # Entry point
-│   │   │   ├── PoseClassifier.kt               # MediaPipe wrapper
-│   │   │   ├── WorkoutEngine.kt                # Rep counting logic
-│   │   │   ├── Utils.kt                        # Helper functions
-│   │   │   ├── db/
-│   │   │   │   ├── SessionDatabase.kt          # Room DB setup
-│   │   │   │   ├── SessionEntity.kt            # Workout data model
-│   │   │   │   └── SessionRepository.kt        # Data access layer
-│   │   │   └── ui/
-│   │   │       ├── WorkoutApp.kt               # Main workout screen
-│   │   │       ├── WorkoutSessionScreen.kt     # Active session UI
-│   │   │       ├── VisualizationComponents.kt  # Charts & Graphs
-│   │   │       ├── HistoryScreen.kt            # Analytics & history
-│   │   │       ├── PreviewCameraView.kt        # Camera preview
-│   │   │       └── theme/                      # Material 3 theme
-│   │   ├── res/                                # Resources
-│   │   └── AndroidManifest.xml
-│   └── build.gradle                            # Module dependencies
-├── build.gradle                                # Project config
-├── settings.gradle                             # Gradle settings
-└── .gitignore                                  # Git ignore rules
-```
-
-## Tech Stack
-
-| Component | Technology |
-|-----------|-----------|
-| **Language** | Kotlin |
-| **UI Framework** | Jetpack Compose + Material 3 |
-| **Camera** | CameraX |
-| **ML/Pose Detection** | MediaPipe Tasks Vision 0.20230731 |
-| **Database** | Room (SQLite) |
-| **Concurrency** | Kotlin Coroutines |
-| **Navigation** | Navigation Compose 2.7.7 |
-| **Build Tool** | Gradle 8.4.2 |
-| **Min SDK** | 26 (Android 8.0) |
-| **Target SDK** | 34 (Android 14) |
-
-## Troubleshooting
-
-### Build Issues
-
-**"JAVA_HOME is not set"**
 ```powershell
-# Set JAVA_HOME to Android Studio's JBR
-$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+.\gradlew.bat testDebugUnitTest assembleDebug lintDebug
 ```
 
-**"Conflicting import" or Kotlin compilation errors**
-- Already fixed in the latest version
-- Run `.\gradlew.bat clean build` if issues persist
+**macOS and Linux**
 
-**Gradle sync fails**
-- Check internet connection (needs to download dependencies)
-- Use Android Studio's "Invalidate Caches / Restart"
+```sh
+./gradlew testDebugUnitTest assembleDebug lintDebug
+```
 
-### Runtime Issues
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. You can also download the `RepMind-debug-apk` artifact from a successful [GitHub Actions build](https://github.com/Vinay-kumar-code/RepMind/actions/workflows/build-apk.yml). An optional `MAPS_API_KEY` supplied through the build environment or `local.properties` enables a Google Maps basemap for live outdoor tracking. Saved route traces can be viewed without an API key.
 
-**App crashes on startup**
-- ⚠️ Ensure `pose_landmarker_full.task` is in `app/src/main/assets/`
-- Grant camera permission when prompted
-- Check logcat for error messages
+Run the community server tests from the repository root with Python 3.11 or newer.
 
-**Camera preview is black / frozen**
-- Grant camera permission in Android settings
-- Test on a physical device (emulator camera is unreliable)
-- Restart the app
+```sh
+python -m unittest discover -s server
+```
 
-**No pose detection / reps not counting**
-- Verify model file is correctly placed
-- Ensure good lighting conditions
-- Position your full upper body in frame
-- Keep camera stable (use a stand or tripod)
-- Check that you're performing clear movements
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| [`app/src/main/`](app/src/main/) | Kotlin Android app using Jetpack Compose, CameraX, MediaPipe, and Room |
+| [`app/src/test/`](app/src/test/) | Android unit tests |
+| [`server/`](server/) | Optional community website, API, tests, and Docker configuration |
 
 ## Contributing
 
-Contributions are welcome! If you'd like to improve Track Mate V2:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+Run the checks above before opening a pull request. For bug reports, include the app version, device model, Android version, and steps to reproduce. Add relevant Logcat output if available. [Open a GitHub issue](https://github.com/Vinay-kumar-code/RepMind/issues).
 
 ## License
 
-This project is for educational and personal use.  
-MediaPipe and other libraries are subject to their respective licenses (Apache 2.0 for MediaPipe).
+RepMind is licensed under the [GNU General Public License v3.0](LICENSE).
 
-## Support
-
-Having issues or questions?
-
-1. Check the [Troubleshooting](#troubleshooting) section above
-2. Verify the MediaPipe model file is correctly placed
-3. Test on a physical device with good lighting
-4. Open an issue on GitHub with:
-   - Android version and device model
-   - Steps to reproduce the issue
-   - Logcat output (if applicable)
-
----
-
-**Built with ❤️ by [Vinay Kumar](https://github.com/Vinay-kumar-code)**
-
-*Transform your fitness journey with AI-powered workout tracking!*
+Created by [Vinay Kumar](https://github.com/Vinay-kumar-code).

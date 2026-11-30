@@ -19,7 +19,10 @@ class WorkoutEngine(private val listener: Listener? = null) {
     enum class ExerciseType { 
         PUSHUP, SQUAT, BICEP_LEFT, BICEP_RIGHT, LUNGES, SHOULDER_PRESS, JUMPING_JACKS, PULLUP,
         LATERAL_RAISES, GLUTE_BRIDGES, CRUNCHES, TRICEP_DIPS, HIGH_KNEES, LEG_RAISES, PLANK,
-        BURPEES, MOUNTAIN_CLIMBERS, RUSSIAN_TWISTS, CALF_RAISES
+        BURPEES, MOUNTAIN_CLIMBERS, RUSSIAN_TWISTS, CALF_RAISES,
+        ROMANIAN_DEADLIFT, SIDE_LUNGES, DONKEY_KICKS, WALL_SIT, BENT_OVER_ROW,
+        FRONT_RAISES, STANDING_SIDE_BENDS, STEP_JACKS,
+        SIT_TO_STAND, HAMSTRING_CURLS, HIP_ABDUCTIONS, OVERHEAD_TRICEPS_EXTENSIONS
     }
 
     data class Feedback(
@@ -45,6 +48,7 @@ class WorkoutEngine(private val listener: Listener? = null) {
         const val LEFT_KNEE = 25; const val RIGHT_KNEE = 26
         const val LEFT_ANKLE = 27; const val RIGHT_ANKLE = 28
         const val VISIBILITY_THRESHOLD = 0.5f
+        const val MAX_PLANK_FRAME_GAP_MS = 750L
     }
 
     // Config (defaults for pushup). Branches per exercise.
@@ -110,7 +114,6 @@ class WorkoutEngine(private val listener: Listener? = null) {
 
     // Plank Hold State
     private var lastPlankSecondLoggedMs = 0L
-    private var plankActiveHold = false
     private var highKneeActiveLeg = "none" // "none", "left", "right"
 
     // 4 New Workout Types State
@@ -129,6 +132,8 @@ class WorkoutEngine(private val listener: Listener? = null) {
     private var calfRaiseBaselineShoulderY = Float.NaN
     private var calfRaiseMinKneeAngle = 155f
     private var minCalfRiseDelta = 0.022f
+
+    private val additionalTracker = AdditionalExerciseTracker()
 
     private val leftAngles = ArrayDeque<Float>()
     private val rightAngles = ArrayDeque<Float>()
@@ -162,9 +167,9 @@ class WorkoutEngine(private val listener: Listener? = null) {
     fun setExerciseType(type: ExerciseType) {
         if (exercise != type) {
             val oldXp = totalXp
+            exercise = type
             reset() // resets reps and totalXp
             totalXp = oldXp // keep totalXp across exercise switches
-            exercise = type
             when(type) {
                 ExerciseType.PUSHUP -> { downAngleThreshold = 100f; upAngleThreshold = 160f; minRepIntervalMs = 600L }
                 ExerciseType.SQUAT -> { squatDownKneeAngle = 100f; squatUpKneeAngle = 170f; minRepIntervalMs = 700L }
@@ -186,16 +191,48 @@ class WorkoutEngine(private val listener: Listener? = null) {
                 ExerciseType.MOUNTAIN_CLIMBERS -> { minRepIntervalMs = 350L }
                 ExerciseType.RUSSIAN_TWISTS -> { minRepIntervalMs = 400L }
                 ExerciseType.CALF_RAISES -> { minRepIntervalMs = 600L }
+                else -> Unit
             }
         }
     }
     fun getExerciseType() = exercise
 
-    fun updateFromLandmarks(landmarks: List<FloatArray>?, timestampMs: Long = 0L) {
-        if (landmarks == null || landmarks.size <= RIGHT_ANKLE) return
+    fun updateFromLandmarks(
+        landmarks: List<FloatArray>?,
+        timestampMs: Long = 0L,
+        frameAspectRatio: Float = 1f
+    ) {
         val nowIst = if (timestampMs > 0L) timestampMs else currentIstMillis()
-        val dt = if (lastTimestamp == 0L) 0L else (nowIst - lastTimestamp)
+        val additional = AdditionalExercise.forType(exercise)
+        if (additional != null) {
+            val result = additionalTracker.update(additional, landmarks, nowIst, frameAspectRatio)
+            if (result.completed) incrementReps(nowIst, additional.baseXp(xpRates))
+            val atTarget = result.stage == "return" || result.stage == "holding"
+            lastFeedback = lastFeedback.copy(
+                reps = reps,
+                stage = result.stage,
+                depthPercent = result.progress,
+                formScore = result.progress,
+                validDepth = atTarget,
+                repImminent = result.stage == "return",
+                rangeOk = atTarget
+            )
+            listener?.onFrameFeedback(lastFeedback)
+            return
+        }
+        if (exercise == ExerciseType.PLANK && lastTimestamp != 0L &&
+            nowIst - lastTimestamp > MAX_PLANK_FRAME_GAP_MS
+        ) {
+            clearPlankHold()
+        }
         lastTimestamp = nowIst
+        if (landmarks == null || landmarks.size <= RIGHT_ANKLE) {
+            if (exercise == ExerciseType.PLANK) {
+                clearPlankHold()
+                emitFeedback(Float.NaN, Float.NaN, nowIst)
+            }
+            return
+        }
         try {
             when(exercise) {
                 ExerciseType.PUSHUP -> processPushup(landmarks, nowIst)
@@ -217,6 +254,7 @@ class WorkoutEngine(private val listener: Listener? = null) {
                 ExerciseType.MOUNTAIN_CLIMBERS -> processMountainClimbers(landmarks, nowIst)
                 ExerciseType.RUSSIAN_TWISTS -> processRussianTwists(landmarks, nowIst)
                 ExerciseType.CALF_RAISES -> processCalfRaises(landmarks, nowIst)
+                else -> Unit
             }
         } catch (_: Exception) {}
     }
@@ -928,7 +966,11 @@ class WorkoutEngine(private val listener: Listener? = null) {
     private fun processPlank(lm: List<FloatArray>, ts: Long) {
         val lVis = visible(lm, LEFT_SHOULDER, LEFT_HIP, LEFT_ANKLE)
         val rVis = visible(lm, RIGHT_SHOULDER, RIGHT_HIP, RIGHT_ANKLE)
-        if (!lVis && !rVis) { emitFeedback(Float.NaN, Float.NaN, ts); return }
+        if (!lVis && !rVis) {
+            clearPlankHold()
+            emitFeedback(Float.NaN, Float.NaN, ts)
+            return
+        }
 
         val lAngle = if (lVis) calculateAngle(lm[LEFT_SHOULDER], lm[LEFT_HIP], lm[LEFT_ANKLE]) else Float.NaN
         val rAngle = if (rVis) calculateAngle(lm[RIGHT_SHOULDER], lm[RIGHT_HIP], lm[RIGHT_ANKLE]) else Float.NaN
@@ -948,20 +990,25 @@ class WorkoutEngine(private val listener: Listener? = null) {
 
         if (isGoodForm) {
             stage = "holding"
-            plankActiveHold = true
             if (lastPlankSecondLoggedMs == 0L) {
                 lastPlankSecondLoggedMs = ts
             } else if (ts - lastPlankSecondLoggedMs >= 1000L) {
-                lastPlankSecondLoggedMs = ts
+                lastPlankSecondLoggedMs += 1000L
                 incrementReps(ts, LevelSystem.xpPerPlankSecond(xpRates))
             }
         } else {
             stage = if (deviation > plankThresholdDeg) "misaligned" else "ready"
-            plankActiveHold = false
-            lastPlankSecondLoggedMs = ts
+            lastPlankSecondLoggedMs = 0L
         }
 
         emitFeedback(smoothL, smoothR, ts)
+    }
+
+    private fun clearPlankHold() {
+        stage = "ready"
+        lastPlankSecondLoggedMs = 0L
+        leftAngles.clear()
+        rightAngles.clear()
     }
 
     // ----------------------- BURPEES -----------------------
@@ -1228,6 +1275,7 @@ class WorkoutEngine(private val listener: Listener? = null) {
             ExerciseType.MOUNTAIN_CLIMBERS -> if (mountainClimberActiveLeg != "none") 100 else 0
             ExerciseType.RUSSIAN_TWISTS -> if (russianTwistSide != "center") 100 else 0
             ExerciseType.CALF_RAISES -> if (stage == "up") 100 else 0
+            else -> 0
         }
         val amplitude = (cycleMaxAngle - cycleMinAngle).coerceAtLeast(0f)
         val validDepth = when(exercise) {
@@ -1248,6 +1296,7 @@ class WorkoutEngine(private val listener: Listener? = null) {
             ExerciseType.MOUNTAIN_CLIMBERS -> mountainClimberActiveLeg != "none"
             ExerciseType.RUSSIAN_TWISTS -> russianTwistSide != "center"
             ExerciseType.CALF_RAISES -> stage == "up"
+            else -> false
         }
         val repImminent = when(exercise) {
             ExerciseType.CALF_RAISES -> stage == "up"
@@ -1303,11 +1352,22 @@ class WorkoutEngine(private val listener: Listener? = null) {
     fun getTotalXp() = totalXp
     fun getLastFeedback(): Feedback = lastFeedback
 
+    fun interruptAdditionalTracking() {
+        if (AdditionalExercise.forType(exercise) != null) {
+            additionalTracker.resetAttempt()
+            lastFeedback = lastFeedback.copy(
+                stage = "position", depthPercent = 0, formScore = 0,
+                validDepth = false, repImminent = false, rangeOk = false
+            )
+        }
+    }
+
     fun reset() {
+        additionalTracker.reset()
         reps = 0; totalXp = 0f; stage = "up"; lastRepTime = 0L
         leftAngles.clear(); rightAngles.clear(); cycleMinAngle = 180f; cycleMaxAngle = 0f
         bottomReachTime = 0L; topReachTime = 0L; lastTimestamp = 0L
-        lastPlankSecondLoggedMs = 0L; plankActiveHold = false; highKneeActiveLeg = "none"
+        lastPlankSecondLoggedMs = 0L; highKneeActiveLeg = "none"
         pullupStartWristY = 0f; pullupStartShoulderY = 0f; pullupStartHipY = 0f; pullupHasHips = false
         pushupStartWristY = 0f; pushupStartShoulderY = 0f
         squatStartHipY = 0f; squatMaxHipY = 0f
@@ -1318,7 +1378,9 @@ class WorkoutEngine(private val listener: Listener? = null) {
         mountainClimberActiveLeg = "none"
         russianTwistSide = "center"
         calfRaiseBaselineShoulderY = Float.NaN
-        lastFeedback = Feedback(0, "up", 180f, 180f, 180f, 0, 0, false, false, 0f, true, exercise)
+        val addedExercise = AdditionalExercise.forType(exercise) != null
+        lastFeedback = Feedback(0, if (addedExercise) "position" else "up", 180f, 180f, 180f,
+            0, 0, false, false, 0f, !addedExercise, exercise)
         resetCallbacks.forEach { it.invoke() }
         listener?.onRepCountUpdated(reps); listener?.onXpUpdated(totalXp)
     }
